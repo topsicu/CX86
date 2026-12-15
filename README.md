@@ -27,25 +27,51 @@ Implementare 100% dinamică în **Python 3.12 pur** (zero dependențe externe, f
 - **Compresor Universal de String-uri & Date**: bit dedicat `\n` final pe `.asciz`, scurtătură ISO-C99 pentru format-strings unitare (`%d`, `%ld`, `%08x`...), back-references **LZ77 intra-modul**, regulă tipografică de spațiu după `,`/`=`/`:`, predictor de continuare UTF-8 (`0xC2..0xDF` → `0x80..0xBF`), arbore neechilibrat pe frecvențele latine cu mixing de ordin 1 pe octetul anterior, și reprezentare scurtă pe 12/16 biți pentru float/double IEEE-754 dyadice.
 - **Codor Aritmetic Binar PAQ8-Style (0 octeți header extern)**: Range Coder pe 32 biți cu **Log-Odds Context Mixing** în aritmetică întreagă fixă (`STRETCH`/`SQUASH` 12-bit), codare binară trunchiată (`index`) și terminare minimală de interval (`0,35 B`/fișier overhead total de flush + rotunjire).
 
+### Nou în `CX86-Ultra v3` (`CX86Config` — Metode Adăugate & Ablation)
+- **Codare Progresii Aritmetice & Delta pe Vectori Numerici (`use_array_delta`, activ default — `-22 B`)**: detectează vectori `.long` și `.float` (`len >= 3`) care formează progresii aritmetice exacte (`(start, step, len)`) sau secvențe cu diferențe mici (delta zigzag între elemente consecutive, respectiv delta pe mantise/exponenți IEEE-754).
+- **Model Lingvistic Static Universal Order-1 (`use_lang_model`, activ default — `-15 B`)**: tabel static universal de bigrame (22 caractere de bază × 8 succesori probabili pentru text latin/RO/EN și `printf`/`scanf` C-stdio) integrat cu un bit de hit-rate adaptiv în compresorul de string-uri `.asciz`/`.ascii`.
+- **Alte metode implementate în `CX86Config` și evaluate în ablation (dezactivate default)**:
+  - **Expresii fără registru / acumulator implicit `%eax` (`use_expr_regfree`)**: fuziune `M_LOAD_CMP_JCC` (`movl src1, %eax; cmpl src2, %eax; j<cc>`) și bit implicit `%eax` pe `OP_M_LOAD_ALU` (`-4 B` izolat, `0 B` combinat cu v3).
+  - **Online-SGD PAQ8 Logistic Mixer (`use_sgd_mixer`)**: mixer logistic pe 4 contexte (`Order-0`, `prev_op`, `(prev2_op, prev_op)`, `top_mru_reg`) cu ponderi în virgulă fixă actualizate online prin gradient descent (`-3 B` izolat, `+2 B` combinat pe fișiere scurte din cauza vitezei de convergență).
+  - **Canonizare Peephole Semantică (`use_semantic`)**: transformări funcțional-echivalente (`movl $0, %r → xorl %r, %r`, `cmpl $0, %r → testl %r, %r`, `addl/subl $1 → incl/decl` cu analiză de liveness pe EFLAGS); produce `+5 B` deoarece diluează probabilitățile macro-opurilor dominante.
+
 ---
 
-## Rezultate (`CX86-Ultra v2`) pe Corpusul `assembly_to_machine_code` (90 Programe)
+## Rezultate pe Corpusul `assembly_to_machine_code` (90 Programe)
 
 Toate cele 90 de programe (`2.310` instrucțiuni IA-32 → `1.393` opcodes `CX86`, incluzând toate secțiunile `.rodata`/`.data`/`.bss`, șirurile, float-urile și simbolurile) trec verificarea **round-trip octet-cu-octet** (`orig.asm → .cx86 → decoded.asm → x86 standard`) și suita de teste dinamice pe programe nevăzute (`13/13 OK`).
 
-| Reprezentare | Total (90 fișiere) | Medie per fișier (raport) | Raport agregat | Record ([6.asm](assembly_to_machine_code/6.asm)) |
-|---|---:|---:|---:|---:|
-| **Standard ELF32 (`.o`)** | `70.240 B` | **21,77× mai compact** | **16,22×** (`6,16%`) | `548 B → 8 B` (**68,5×**) |
-| **Sursă Assembly AT&T (`.asm`)** | `54.018 B` | **13,22× mai compact** | **12,48×** (`8,02%`) | `156 B → 8 B` (**19,5×**) |
-| **`LZMA2-Extreme` (`FORMAT_RAW`) pe `.asm`** | `24.357 B` | — | **5,63×** mai mic | — |
-| **Octeți raw x86 + `LZMA2-Extreme`** *(fără simboluri/relocări)* | `8.172 B` | — | **1,89×** mai mic | — |
-| **Octeți raw x86 + `Deflate-9`** *(fără simboluri/relocări)* | `7.547 B` | — | **1,74×** mai mic | — |
-| **Secțiuni x86 raw (`.text + .data + .rodata`)** | `9.429 B` | **2,24× mai compact** | **2,18×** (`45,92%`) | `32 B → 8 B` (**4,0×**) |
-| **Doar `.text` x86 gol** *(fără date/string-uri/simboluri)* | `7.270 B` | **1,76× mai compact** | **1,68×** (`59,56%`) | `28 B → 8 B` (**3,5×**) |
-| **`CX86-Ultra v2` (`--raw-bits`, fără codor entropic)** | `5.149 B` | — | `54,61%` din x86 raw | — |
-| **`CX86-Ultra v2` (Final Compact)** | **`4.330 B`** | **`48,1 B`/fișier** | **`15,00 biți`/IA-32 insn** | **`8 B` (`10,67 biți`/insn)** |
+### Benchmark `CX86-Ultra v3` vs `CX86-Ultra v2`
 
-*(În testul comparativ direct per fișier, `CX86-Ultra v2` bate atât `LZMA2-Extreme (FORMAT_RAW)` cât și `Deflate-9 (wbits=-15)` pe **90 din 90 de fișiere**.)*
+| Reprezentare | Total (90 fișiere) | Medie per fișier (`v2` / `v3`) | Raport agregat (`v2` / `v3`) | Record ([6.asm](assembly_to_machine_code/6.asm)) |
+|---|---:|---:|---:|---:|
+| **Standard ELF32 (`.o`)** | `70.240 B` | **21,77×** / **22,07×** | **16,22×** (`6,16%`) / **16,36×** (`6,11%`) | `548 B → 8 B` (**68,5×**) |
+| **Sursă Assembly AT&T (`.asm`)** | `54.018 B` | **13,22×** / **13,35×** | **12,48×** (`8,02%`) / **12,58×** (`7,95%`) | `156 B → 8 B` (**19,5×**) |
+| **`LZMA2-Extreme` (`FORMAT_RAW`) pe `.asm`** | `24.357 B` | — | **5,63×** / **5,67×** mai mic | — |
+| **Octeți raw x86 + `LZMA2-Extreme`** *(fără simboluri/relocări)* | `8.172 B` | — | **1,89×** / **1,90×** mai mic | — |
+| **Octeți raw x86 + `Deflate-9`** *(fără simboluri/relocări)* | `7.547 B` | — | **1,74×** / **1,76×** mai mic | — |
+| **Secțiuni x86 raw (`.text + .data + .rodata`)** | `9.429 B` | **2,24×** / **2,27×** | **2,18×** (`45,92%`) / **2,20×** (`45,53%`) | `32 B → 8 B` (**4,0×**) |
+| **Doar `.text` x86 gol** *(fără date/string-uri/simboluri)* | `7.270 B` | **1,76×** / **1,78×** | **1,68×** (`59,56%`) / **1,69×** (`59,05%`) | `28 B → 8 B` (**3,5×**) |
+| **`CX86-Ultra v2` (`--raw-bits`, fără codor entropic)** | `5.149 B` | — | `54,61%` din x86 raw | — |
+| **`CX86-Ultra v3` (`--raw-bits`, fără codor entropic)** | `5.111 B` | — | `54,20%` din x86 raw | — |
+| **`CX86-Ultra v2` (Final Compact)** | **`4.330 B`** | `48,1 B`/fișier | `15,00 biți`/IA-32 insn | `8 B` (`10,67 biți`/insn) |
+| **`CX86-Ultra v3` (Final Compact — Default)** | **`4.293 B`** (`-37 B`) | **`47,7 B`/fișier** | **`14,87 biți`/IA-32 insn** | **`8 B` (`10,67 biți`/insn)** |
+
+*(În testul comparativ direct per fișier, atât `v2` cât și `v3` bat `LZMA2-Extreme (FORMAT_RAW)` și `Deflate-9 (wbits=-15)` pe **90 din 90 de fișiere**.)*
+
+### Studiu de Ablation `v2 → v3` (90 fișiere, round-trip 90/90)
+
+| Configurație | Total | Delta vs `v2` | Verificare | Timp (90 fiș.) |
+|---|---:|---:|:---:|---:|
+| `v2` Baseline (`all False`) | `4.330 B` | `0 B` | 90/90 exact x86 | `0,71s` |
+| `+ use_expr_regfree` | `4.326 B` | `-4 B` | 90/90 exact x86 | `0,71s` |
+| `+ use_sgd_mixer` | `4.327 B` | `-3 B` | 90/90 exact x86 | `0,96s` |
+| `+ use_lang_model` | `4.315 B` | `-15 B` | 90/90 exact x86 | `0,70s` |
+| `+ use_array_delta` | `4.308 B` | `-22 B` | 90/90 exact x86 | `0,74s` |
+| **`v3` Default (`use_lang_model + use_array_delta`)** | **`4.293 B`** | **`-37 B`** | **90/90 exact x86** | **`0,70s`** |
+| `use_lang_model + use_array_delta + use_expr_regfree` | `4.293 B` | `-37 B` | 90/90 exact x86 | `0,73s` |
+| `use_lang_model + use_array_delta + use_sgd_mixer` | `4.295 B` | `-35 B` | 90/90 exact x86 | `0,98s` |
+| `use_semantic` (echivalență funcțională) | `4.335 B` | `+5 B` | 90/90 funcțional | `0,70s` |
 
 ---
 
