@@ -1,16 +1,7 @@
-"""Self-contained Bitstream, PAQ-lite Multi-Context Integer Mixer & Zero-Header Range Coder.
-
-Implements two interchangeable backends sharing the exact same `StreamEncoder` / `StreamDecoder` API:
-1. `AdaptiveRangeWriter` / `AdaptiveRangeReader`:
-   12-bit probability adaptive binary range coder with count-weighted multi-context
-   mixing (Order-0 prior + Order-1 + Order-2 contexts in deterministic integer arithmetic)
-   and minimal-byte interval termination.
-2. `RawBitWriter` / `RawBitReader`:
-   Direct bit-packed stream (`--raw-bits` mode) for transparent bit-level inspection.
-"""
+"""Self-contained Bitstream, PAQ8-Style Log-Odds Logistic Context Mixer & Zero-Header Range Coder."""
 
 from __future__ import annotations
-import copy
+import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 PROB_BITS = 12
@@ -18,18 +9,37 @@ PROB_MAX = 1 << PROB_BITS      # 4096
 PROB_HALF = PROB_MAX >> 1      # 2048
 TOP_VALUE = 1 << 24
 
-# Byte 0 escape conventions for zero-header range stream:
-# - `0xFF`: explicitly marks `--raw-bits` stream (`0xFF` + 1-byte raw flags + raw bits)
-# - `0xFE`: byte-stuffing escape if a range-coded stream's first byte happens to be >= 0xFE
 RAW_MODE_MARKER = 0xFF
 RANGE_ESCAPE_MARKER = 0xFE
 
+# Deterministic integer PAQ8 log-odds tables:
+# `STRETCH[p]` maps `p in [1..4095]` -> `round(256 * ln(p / (4096 - p)))` in `[-2129..2129]`
+# `SQUASH[x + 2048]` maps `x in [-2048..2047]` -> `round(4096 / (1 + exp(-x / 256)))` in `[1..4095]`
+STRETCH: Tuple[int, ...] = tuple(
+    0 if p == 0 else (
+        2129 if p >= PROB_MAX else max(-2048, min(2047, int(round(256.0 * math.log(p / (PROB_MAX - p))))))
+    )
+    for p in range(PROB_MAX)
+)
+
+SQUASH: Tuple[int, ...] = tuple(
+    max(1, min(PROB_MAX - 1, int(round(PROB_MAX / (1.0 + math.exp(-x / 256.0))))))
+    for x in range(-2048, 2048)
+)
+
+
+def _squash(x: int) -> int:
+    if x <= -2048:
+        return SQUASH[0]
+    if x >= 2047:
+        return SQUASH[4095]
+    return SQUASH[x + 2048]
+
 
 class ContextBank:
-    """On-demand bank of adaptive binary probability + count models: key -> [p0_12bit, count]."""
+    """On-demand bank of adaptive binary probability + count models: key -> `(count << 12) | p0`."""
 
     def __init__(self) -> None:
-        # Store packed int `(count << 12) | p0` for fast O(1) dict copy during Viterbi DP!
         self.table: Dict[str, int] = {}
 
     def clone(self) -> "ContextBank":
@@ -51,7 +61,6 @@ class ContextBank:
         else:
             p0 = v & 0xFFF
             cnt = v >> 12
-        # Adaptive learning rate: faster when count is small (1/8), steadier later (1/16)
         eff_shift = 3 if cnt < 4 else shift
         if bit == 0:
             p0 += (PROB_MAX - p0) >> eff_shift
@@ -62,12 +71,8 @@ class ContextBank:
         self.table[key] = (ncnt << 12) | p0
 
 
-# ---------------------------------------------------------------------------
-# Adaptive Binary Range Coder with Multi-Context Mixing
-# ---------------------------------------------------------------------------
-
 class AdaptiveRangeWriter:
-    """Bit-exact adaptive binary range encoder with cloneable state for Viterbi DP."""
+    """Bit-exact adaptive binary range encoder with PAQ8 log-odds mixing & cloneable DP state."""
 
     def __init__(self) -> None:
         self.ctx = ContextBank()
@@ -76,7 +81,7 @@ class AdaptiveRangeWriter:
         self.cache: int = -1
         self.ff_count: int = 0
         self.out = bytearray()
-        self.exact_bits: float = 0.0  # exact fractional bit accumulator for Viterbi DP cost!
+        self.exact_bits: float = 0.0
 
     def clone(self) -> "AdaptiveRangeWriter":
         c = AdaptiveRangeWriter()
@@ -105,7 +110,6 @@ class AdaptiveRangeWriter:
         self.low = (self.low & 0x00FFFFFF) << 8
 
     def _encode_with_p0(self, p0: int, bit: int) -> None:
-        import math
         prob = (p0 / PROB_MAX) if bit == 0 else ((PROB_MAX - p0) / PROB_MAX)
         self.exact_bits -= math.log2(prob)
 
@@ -127,22 +131,22 @@ class AdaptiveRangeWriter:
         self.ctx.update(ctx_key, init_p0, bit)
 
     def put_bit_mix(self, ctx_keys: Sequence[str], bit: int, init_prob11: int = 1024) -> None:
-        """Count-weighted deterministic integer context mixer across Order-0..Order-K contexts."""
+        """PAQ8 log-odds logistic context mixer across Order-0..Order-K contexts."""
         init_p0 = max(1, min(PROB_MAX - 1, init_prob11 << 1))
         num = 0
         den = 0
         for order, ck in enumerate(ctx_keys):
             p_k, cnt_k = self.ctx.get_p0_cnt(ck, init_p0)
             if order == 0:
-                w = 4 + min(cnt_k, 12)
+                w = 6 + min(cnt_k, 12)
             elif order == 1:
-                w = cnt_k * 6
+                w = min(cnt_k, 20) * 5
             else:
-                w = cnt_k * 18
+                w = min(cnt_k, 20) * 14
             if w > 0:
-                num += w * p_k
+                num += w * STRETCH[p_k]
                 den += w
-        p0 = max(1, min(PROB_MAX - 1, num // den)) if den > 0 else init_p0
+        p0 = _squash(num // den) if den > 0 else init_p0
         self._encode_with_p0(p0, bit)
         for ck in ctx_keys:
             self.ctx.update(ck, init_p0, bit)
@@ -216,24 +220,20 @@ class AdaptiveRangeReader:
         for order, ck in enumerate(ctx_keys):
             p_k, cnt_k = self.ctx.get_p0_cnt(ck, init_p0)
             if order == 0:
-                w = 4 + min(cnt_k, 12)
+                w = 6 + min(cnt_k, 12)
             elif order == 1:
-                w = cnt_k * 6
+                w = min(cnt_k, 20) * 5
             else:
-                w = cnt_k * 18
+                w = min(cnt_k, 20) * 14
             if w > 0:
-                num += w * p_k
+                num += w * STRETCH[p_k]
                 den += w
-        p0 = max(1, min(PROB_MAX - 1, num // den)) if den > 0 else init_p0
+        p0 = _squash(num // den) if den > 0 else init_p0
         bit = self._decode_with_p0(p0)
         for ck in ctx_keys:
             self.ctx.update(ck, init_p0, bit)
         return bit
 
-
-# ---------------------------------------------------------------------------
-# Raw Bit-Packed Backend (`--raw-bits` mode)
-# ---------------------------------------------------------------------------
 
 class RawBitWriter:
     def __init__(self) -> None:
@@ -294,10 +294,6 @@ class RawBitReader:
         return self.get_bit("")
 
 
-# ---------------------------------------------------------------------------
-# High-Level Structured Primitives
-# ---------------------------------------------------------------------------
-
 class StreamEncoder:
     def __init__(self, raw_mode: bool = False) -> None:
         self.raw_mode = raw_mode
@@ -317,7 +313,6 @@ class StreamEncoder:
         self.backend.put_bit(ctx, b & 1, p0_11)
 
     def bit_exact(self, b: int, p0_12: int) -> None:
-        """Encode a bit with an exact known mathematical probability `p0_12` in `[1..4095]` (no table adaptation)."""
         p0_clamped = max(1, min(PROB_MAX - 1, p0_12))
         if self.raw_mode:
             self.backend.put_bit("", b & 1)
@@ -338,7 +333,6 @@ class StreamEncoder:
             node = (node << 1) | b
 
     def uint_bits_mix(self, base_ctx: str, prev_ctx: str, val: int, nbits: int, root_priors: Optional[Dict[int, int]] = None) -> None:
-        """Encode `nbits` binary tree mixing Order-0 (`base_ctx`) + Order-1 (`prev_ctx`)."""
         if nbits <= 0:
             return
         node = 1
