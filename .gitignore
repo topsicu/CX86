@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.bin
+*.lst
+*.cx86
+.pytest_cache/
