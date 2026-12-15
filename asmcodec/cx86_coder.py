@@ -1,16 +1,12 @@
-"""CX86-Ultra Dynamic Compact Machine Code Encoder (`ModuleIR` -> `.cx86`).
+"""CX86-Ultra v2 (Experimental Branch `exp/ultra-compaction`) Dynamic Compact Encoder.
 
-Key Universal Compression Mechanisms (100% Dynamic, Zero Test-Set Hardcoding):
-1. Zero-header adaptive multi-context range coding (PAQ-lite count-weighted integer mixing).
-2. Enumerative combinatorial label placement in `.text` (near-zero framing overhead).
-3. Move-To-Front (MRU) live register dataflow predictor (`%eax..%edi`).
-4. Universal C/UTF-8 string compressor: `.asciz` trailing-newline flag, ISO-C99 format
-   tokens (`%d`, `%ld`, `%s`, ...), unbalanced Latin letter-frequency tree, UTF-8
-   diacritic continuation predictor, and intra-module LZ77 substring back-references.
-5. Extended universal x86-32 macro-ISA (`M_PROLOGUE`, `M_EPILOGUE`, `M_CALL_SEQ`,
-   `M_ESP_CALL`, `M_LOAD_ALU`, `M_CMP_JCC`, `M_TEST_JCC`, `M_DEC_JNZ`, `M_INC_CMP_JCC`,
-   `M_DIV32`, `M_ZERO_REG`, `M_SYS_EXIT`) + Tier-1 + Tier-2 full IA-32 fallback.
-6. Viterbi Dynamic Programming optimal instruction parser over basic-block DAGs.
+Additions over `main` (4,354 B baseline):
+1. PAQ8 log-odds logistic context mixing (`STRETCH` / `SQUASH` integer tables).
+2. Intra-module instruction-subsequence LZ77 (`OP_M_REPEAT`) integrated into Viterbi DP.
+3. Locality-ordered relative branch targets (`next_block`, `loop_head`, `exit_label`).
+4. Move-To-Front (`data_mru`) on data symbol references.
+5. Register exclusion coding (`MOV_RR` 7 choices) + ABI `%eax` boost after `call`/`div`.
+6. Order-1 exact-byte log-odds context mixing in universal string coding.
 """
 
 from __future__ import annotations
@@ -69,13 +65,13 @@ from .cx86_isa import (
     OP_MOV_RR,
     OP_M_CALL_SEQ,
     OP_M_CMP_JCC,
-    OP_M_DEC_JNZ,
     OP_M_DIV32,
     OP_M_EPILOGUE,
     OP_M_ESP_CALL,
-    OP_M_INC_CMP_JCC,
     OP_M_LOAD_ALU,
+    OP_M_LOOP_LATCH,
     OP_M_PROLOGUE,
+    OP_M_REPEAT,
     OP_M_SYS_EXIT,
     OP_M_TEST_JCC,
     OP_M_ZERO_REG,
@@ -91,7 +87,6 @@ from .parser import eval_expr, parse_att_assembly
 from .x86_encoder import X86Encoder
 from .x86_isa import ALU_OPS, COND_CODES
 
-# Sub-tables for Tier-1 specialized opcodes (`ret` is now handled by `M_EPILOGUE`!)
 UNARY32_LIST = ["negl", "notl", "mull", "divl", "idivl", "imull", "cltd", "leave"]
 UNARY32_TO_IDX = {m: i for i, m in enumerate(UNARY32_LIST)}
 
@@ -119,69 +114,33 @@ PREFIX_TO_IDX = {p: i for i, p in enumerate(PREFIX_LIST)}
 REG_CLASSES = ["R32", "R8", "R16", "XMM", "ST", "SEG", "MMX"]
 REG_CLS_TO_IDX = {c: i for i, c in enumerate(REG_CLASSES)}
 
-INIT_MRU_R32: List[int] = [0, 1, 2, 3, 5, 6, 7, 4]  # eax, ecx, edx, ebx, ebp, esi, edi, esp
-
-# ---------------------------------------------------------------------------
-# Universal String Tables (ISO-C99 Format Specifiers + Unbalanced Latin Tree)
-# ---------------------------------------------------------------------------
+INIT_MRU_R32: List[int] = [0, 1, 2, 3, 5, 6, 7, 4]
 
 C_FMT_TOKENS: List[bytes] = [
     b"d", b"ld", b"u", b"lu", b"s", b"g", b"f", b"c",
     b"x", b"lld", b"llu", b"08x", b"hu", b"lf", b"09u", b"06x",
 ]
 assert len(C_FMT_TOKENS) == 16
-# Sort longest-first for greedy matching while preserving original 4-bit index!
 _C_FMT_MATCH_ORDER: List[Tuple[bytes, int]] = sorted(
     [(tok, idx) for idx, tok in enumerate(C_FMT_TOKENS)],
     key=lambda x: (-len(x[0]), x[1]),
 )
+_PURE_FMT_MAP: Dict[bytes, int] = {b"%" + tok: idx for idx, tok in enumerate(C_FMT_TOKENS)}
 
-STR_GRP_A = b" eaitnro"                           # 8 chars -> 3 bits
-STR_GRP_B = b"slcudmp%=,.-012:"                   # 16 chars -> 4 bits
-STR_GRP_C = b"3456789bfghjkqvwxyz+*/()<>!_?\n\t\""  # 32 chars -> 5 bits
-assert len(STR_GRP_A) == 8 and len(STR_GRP_B) == 16 and len(STR_GRP_C) == 32
-
+STR_GRP_A = b" eaitnro"
+STR_GRP_B = b"slcudmp%=,.-012:"
+STR_GRP_C = b"3456789bfghjkqvwxyz+*/()<>!_?\n\t\""
 STR_MAP_A = {b: i for i, b in enumerate(STR_GRP_A)}
 STR_MAP_B = {b: i for i, b in enumerate(STR_GRP_B)}
 STR_MAP_C = {b: i for i, b in enumerate(STR_GRP_C)}
 
-# Universal IA-32 instruction-mix tree priors across the 31 binary tree nodes of the 5-bit opcode
-# Computed from universal C/x86 instruction mix weights (opcodes 0..15 hot ~82%, macro/mov/alu favored over rare ops)
+
 def _build_opcode_tree_priors() -> Dict[int, int]:
-    # Universal relative weights for opcodes 0..31
     w = [
-        8,  # 0: M_PROLOGUE
-        16, # 1: M_EPILOGUE (includes ret)
-        18, # 2: M_CALL_SEQ
-        4,  # 3: M_ESP_CALL
-        12, # 4: M_CMP_JCC
-        4,  # 5: M_TEST_JCC
-        8,  # 6: M_LOAD_ALU
-        5,  # 7: M_ZERO_REG
-        8,  # 8: MOV_RR
-        14, # 9: MOV_IR
-        10, # 10: MOV_MR
-        8,  # 11: MOV_RM
-        7,  # 12: ALU_RR
-        9,  # 13: ALU_IR
-        6,  # 14: INC_DEC
-        6,  # 15: JMP_LOOP
-        3,  # 16: M_DEC_JNZ
-        2,  # 17: M_INC_CMP_JCC
-        2,  # 18: M_DIV32
-        3,  # 19: M_SYS_EXIT
-        3,  # 20: MOV_IM
-        4,  # 21: ALU_MEM
-        4,  # 22: PUSH
-        3,  # 23: POP
-        3,  # 24: LEA
-        4,  # 25: JCC
-        3,  # 26: UNARY_32
-        2,  # 27: IMUL
-        3,  # 28: SHIFT_32
-        3,  # 29: BYTE_EXT
-        5,  # 30: SSE_FPU
-        3,  # 31: T2_GENERIC
+        8, 16, 18, 4, 12, 4, 8, 5,
+        8, 14, 10, 8, 7, 9, 6, 6,
+        3, 4, 2, 3, 3, 4, 4, 3,
+        3, 4, 3, 2, 3, 3, 5, 3,
     ]
     priors: Dict[int, int] = {}
     for depth in range(5):
@@ -198,11 +157,25 @@ def _build_opcode_tree_priors() -> Dict[int, int]:
 
 
 OPCODE_ROOT_PRIORS: Dict[int, int] = _build_opcode_tree_priors()
-_PURE_FMT_MAP: Dict[bytes, int] = {b"%" + tok: idx for idx, tok in enumerate(C_FMT_TOKENS)}
+
+
+def build_target_order(cur_lbl: int, total_lbls: int) -> List[int]:
+    """Locality-ordered bijection of code label indices `[0..total_lbls-1]`."""
+    if total_lbls <= 1:
+        return list(range(total_lbls))
+    order: List[int] = []
+    seen: Set[int] = set()
+    for c in (cur_lbl % total_lbls, (cur_lbl - 1) % total_lbls, total_lbls - 1, (cur_lbl + 1) % total_lbls, (cur_lbl - 2) % total_lbls):
+        if 0 <= c < total_lbls and c not in seen:
+            seen.add(c)
+            order.append(c)
+    for c in range(total_lbls):
+        if c not in seen:
+            order.append(c)
+    return order
 
 
 def _find_best_lz_match(hist: bytearray, target: bytes, pos: int) -> Tuple[int, int]:
-    """Find best `(dist, length)` match of `target[pos:]` inside `hist` (non-overlapping)."""
     hlen = len(hist)
     rem = len(target) - pos
     if hlen < 3 or rem < 3:
@@ -211,12 +184,10 @@ def _find_best_lz_match(hist: bytearray, target: bytes, pos: int) -> Tuple[int, 
     best_l = 0
     best_dist = 0
     sub3 = target[pos : pos + 3]
-    # Search backward from most recent history for smallest distance
     search_pos = hist.rfind(sub3)
     trials = 0
     while search_pos >= 0 and trials < 16:
         trials += 1
-        # Must stay non-overlapping within `hist` (`search_pos + l <= hlen`)
         lim = min(max_l, hlen - search_pos)
         l = 3
         while l < lim and hist[search_pos + l] == target[pos + l]:
@@ -234,12 +205,10 @@ def _find_best_lz_match(hist: bytearray, target: bytes, pos: int) -> Tuple[int, 
 
 
 def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip_nl_mode: bool = False) -> None:
-    """Universal C/UTF-8 string compressor with LZ77 history + ISO-C format tokens + Latin tree."""
     if strip_nl_mode:
         has_nl = data.endswith(b"\n")
         enc.bit("str:nl", 1 if has_nl else 0, 550)
         core = data[:-1] if has_nl else data
-        # Universal ISO-C99 single-specifier format string shortcut (`"%d"`, `"%ld"`, `"%s"`, `"%g"`, etc.)
         if core in _PURE_FMT_MAP:
             enc.bit("str:pfmt", 1, 1300)
             enc.uint_bits("str:pfid", _PURE_FMT_MAP[core], 4)
@@ -256,7 +225,6 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
     pos = 0
     n = len(core)
     while pos < n:
-        # 1. Intra-module LZ77 back-reference check
         if len(str_hist) >= 3 and (n - pos) >= 3:
             dist, length = _find_best_lz_match(str_hist, core, pos)
             if length >= 3:
@@ -269,8 +237,6 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
             enc.bit("str:lz", 0, 1750)
 
         prev_b = core[pos - 1] if pos > 0 else 0
-
-        # 2. ISO-C99 format token right after '%'
         if prev_b == 0x25:
             matched_idx = -1
             matched_tok = b""
@@ -289,8 +255,6 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
             enc.bit("str:cfmt", 0, 200)
 
         b = core[pos]
-
-        # 2b. Universal typography rule: space `' '` right after `,`, `=`, `:`
         if prev_b in (0x2C, 0x3D, 0x3A):
             if b == 0x20:
                 enc.bit("str:psp", 1, 300)
@@ -299,7 +263,6 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
                 continue
             enc.bit("str:psp", 0, 300)
 
-        # 3. 2-byte UTF-8 continuation predictor (`0xC2..0xDF` -> `0x80..0xBF`)
         if 0xC2 <= prev_b <= 0xDF:
             if 0x80 <= b <= 0xBF:
                 enc.bit("str:u8c", 1, 40)
@@ -309,28 +272,27 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
                 continue
             enc.bit("str:u8c", 0, 40)
 
-        # 4. Unbalanced Latin/ASCII frequency tree with Order-1 prev-class context
         pcls = "sp" if prev_b in (0, 0x20, 0x0A) else ("al" if (97 <= prev_b <= 122) else "ot")
         if b in STR_MAP_A:
-            enc.bit(f"str:ga:{pcls}", 1, 900)
-            enc.uint_bits_mix("str:ca", pcls, STR_MAP_A[b], 3)
+            enc.bit_mix((f"str:ga:{pcls}", f"str:gab:{prev_b}"), 1, 900)
+            enc.uint_bits_mix("str:ca", str(prev_b), STR_MAP_A[b], 3)
         elif b in STR_MAP_B:
-            enc.bit(f"str:ga:{pcls}", 0, 900)
+            enc.bit_mix((f"str:ga:{pcls}", f"str:gab:{prev_b}"), 0, 900)
             enc.bit("str:gb", 1, 900)
-            enc.uint_bits("str:cb", STR_MAP_B[b], 4)
+            enc.uint_bits_mix("str:cb", pcls, STR_MAP_B[b], 4)
         elif b in STR_MAP_C:
-            enc.bit(f"str:ga:{pcls}", 0, 900)
+            enc.bit_mix((f"str:ga:{pcls}", f"str:gab:{prev_b}"), 0, 900)
             enc.bit("str:gb", 0, 900)
             enc.bit("str:gc", 1, 800)
             enc.uint_bits("str:cc", STR_MAP_C[b], 5)
         elif 65 <= b <= 90:
-            enc.bit(f"str:ga:{pcls}", 0, 900)
+            enc.bit_mix((f"str:ga:{pcls}", f"str:gab:{prev_b}"), 0, 900)
             enc.bit("str:gb", 0, 900)
             enc.bit("str:gc", 0, 800)
             enc.bit("str:gd", 1, 750)
             enc.index("str:up", b - 65, 26)
         else:
-            enc.bit(f"str:ga:{pcls}", 0, 900)
+            enc.bit_mix((f"str:ga:{pcls}", f"str:gab:{prev_b}"), 0, 900)
             enc.bit("str:gb", 0, 900)
             enc.bit("str:gc", 0, 800)
             enc.bit("str:gd", 0, 750)
@@ -344,7 +306,6 @@ def put_string_bytes(enc: StreamEncoder, data: bytes, str_hist: bytearray, strip
 
 
 def put_identifier(enc: StreamEncoder, name: str, str_hist: bytearray) -> None:
-    """Compact identifier coder with informed Latin frequency order (`etaoin...`)."""
     raw = name.encode("utf-8")
     all_alpha = all(chr(b) in IDENT_CHAR_TO_IDX for b in raw) and 1 <= len(raw) <= 32
     if all_alpha:
@@ -352,7 +313,6 @@ def put_identifier(enc: StreamEncoder, name: str, str_hist: bytearray) -> None:
         enc.var_uint("id:flen", len(raw) - 1)
         for ch in name:
             idx = IDENT_CHAR_TO_IDX[ch]
-            # Top-8 letters (`etaoinsh`) take 1 + 3 = 4 bits; rest take 1 + 4..5 bits
             if idx < 8:
                 enc.bit("id:t8", 1, 850)
                 enc.uint_bits("id:c8", idx, 3)
@@ -382,18 +342,19 @@ class SymTablePlan:
 class CodeEncoderState:
     enc: StreamEncoder
     mru: List[int]
+    data_mru: List[int]
     prev_op: int
+    cur_lbl: int = 0
 
     def clone(self) -> "CodeEncoderState":
-        return CodeEncoderState(self.enc.clone(), list(self.mru), self.prev_op)
+        return CodeEncoderState(self.enc.clone(), list(self.mru), list(self.data_mru), self.prev_op, self.cur_lbl)
 
 
-# A `CX86OpEmitter` replays encoding of a single CX86 op onto a live `CodeEncoderState`.
 CX86OpEmitter = Callable[[CodeEncoderState], None]
 
 
 class CX86Coder:
-    """Dynamic CX86-Ultra compact machine code encoder with Viterbi DP optimal parsing."""
+    """Dynamic CX86-Ultra v2 compact machine code encoder."""
 
     def __init__(
         self,
@@ -415,6 +376,30 @@ class CX86Coder:
         if expr is None:
             return RelocValue(0)
         return eval_expr(expr, self.sym_positions, self.item_offsets, self.equ_map)
+
+    def _canon_insn_key(self, insn: Instruction) -> tuple:
+        """Canonical evaluated instruction key for exact lossless `OP_M_REPEAT` matching."""
+        # Normalize jump aliases (`je`/`jz`, `jne`/`jnz`) ONLY if they decode identically!
+        m = insn.mnemonic
+        ops_k = []
+        for op in insn.operands:
+            if isinstance(op, RegOp):
+                ops_k.append(("R", op.cls, op.num))
+            elif isinstance(op, ImmOp):
+                rv = self._eval(op.expr)
+                ops_k.append(("I", rv.pos_sym, rv.const))
+            elif isinstance(op, MemOp):
+                rv = self._eval(op.disp) if op.disp is not None else RelocValue(0)
+                ops_k.append((
+                    "M",
+                    rv.pos_sym,
+                    rv.const,
+                    (op.base.cls, op.base.num) if op.base else None,
+                    (op.index.cls, op.index.num) if op.index else None,
+                    op.scale,
+                    op.seg.name if op.seg else None,
+                ))
+        return (m, tuple(insn.prefixes), insn.indirect, tuple(ops_k))
 
     def _collect_referenced_symbols(self) -> Set[str]:
         refs: Set[str] = set()
@@ -499,7 +484,6 @@ class CX86Coder:
             if sname not in defined and sname not in self.equ_map and meta.binding in ("global", "weak"):
                 raw_exts.add(sname)
 
-        # Partition externals into sorted ABI symbols (for tiny delta coding!) + custom externals
         abi_exts = sorted([s for s in raw_exts if s in STD_ABI_SYM_TO_IDX], key=lambda x: STD_ABI_SYM_TO_IDX[x])
         cust_exts = sorted([s for s in raw_exts if s not in STD_ABI_SYM_TO_IDX])
         plan.abi_ext_syms = abi_exts
@@ -512,12 +496,17 @@ class CX86Coder:
         return plan
 
     # -----------------------------------------------------------------------
-    # State-Synchronized Register, Operand & Immediate Encoders
+    # Register, Symbol, Target & Operand Encoders
     # -----------------------------------------------------------------------
 
     def _emit_opcode(self, st: CodeEncoderState, opcode: int) -> None:
         st.enc.uint_bits_mix("op", str(st.prev_op), opcode, 5, OPCODE_ROOT_PRIORS)
         st.prev_op = opcode
+
+    @staticmethod
+    def _boost_r32(st: CodeEncoderState, reg_num: int) -> None:
+        st.mru.remove(reg_num)
+        st.mru.insert(0, reg_num)
 
     @staticmethod
     def _put_r32(st: CodeEncoderState, reg: RegOp) -> None:
@@ -540,6 +529,22 @@ class CX86Coder:
         st.mru.pop(rank)
         st.mru.insert(0, reg.num)
 
+    @staticmethod
+    def _put_r32_excl(st: CodeEncoderState, reg: RegOp, excl_num: int) -> None:
+        avail = [r for r in st.mru if r != excl_num]
+        rank = avail.index(reg.num)
+        if rank == 0:
+            st.enc.bit("r32:e0", 1, 1150)
+        elif rank == 1:
+            st.enc.bit("r32:e0", 0, 1150)
+            st.enc.bit("r32:e1", 1, 1300)
+        else:
+            st.enc.bit("r32:e0", 0, 1150)
+            st.enc.bit("r32:e1", 0, 1300)
+            st.enc.index("r32:er", rank - 2, 5)
+        st.mru.remove(reg.num)
+        st.mru.insert(0, reg.num)
+
     def _put_any_reg(self, st: CodeEncoderState, reg: RegOp) -> None:
         if reg.cls == "R32":
             st.enc.bit("areg:32", 1, 700)
@@ -551,17 +556,51 @@ class CX86Coder:
             st.enc.uint_bits("areg:num", reg.num, 3)
 
     @staticmethod
-    def _put_data_or_any_sym(enc: StreamEncoder, sym: str, plan: SymTablePlan) -> None:
+    def _put_branch_tgt(st: CodeEncoderState, lbl_idx: int, total_lbls: int) -> None:
+        if total_lbls <= 1:
+            return
+        order = build_target_order(st.cur_lbl, total_lbls)
+        rank = order.index(lbl_idx)
+        if rank == 0:
+            st.enc.bit("tgt:r0", 1, 1000)
+        elif total_lbls == 2:
+            st.enc.bit("tgt:r0", 0, 1000)
+        elif rank == 1:
+            st.enc.bit("tgt:r0", 0, 1000)
+            st.enc.bit("tgt:r1", 1, 1050)
+        else:
+            st.enc.bit("tgt:r0", 0, 1000)
+            st.enc.bit("tgt:r1", 0, 1050)
+            st.enc.index("tgt:rest", rank - 2, total_lbls - 2)
+
+    @staticmethod
+    def _put_data_or_any_sym(enc: StreamEncoder, sym: str, plan: SymTablePlan, data_mru: Optional[List[int]] = None) -> None:
         if len(plan.data_syms) > 0 and sym in plan.data_idx:
             if len(plan.all_syms) > len(plan.data_syms):
                 enc.bit("ref:is_d", 1, 250)
-            enc.index("ref:d", plan.data_idx[sym], len(plan.data_syms))
+            didx = plan.data_idx[sym]
+            n_d = len(plan.data_syms)
+            if data_mru is not None and n_d > 2:
+                rank = data_mru.index(didx)
+                if rank == 0:
+                    enc.bit("ref:m0", 1, 1250)
+                elif rank == 1:
+                    enc.bit("ref:m0", 0, 1250)
+                    enc.bit("ref:m1", 1, 1300)
+                else:
+                    enc.bit("ref:m0", 0, 1250)
+                    enc.bit("ref:m1", 0, 1300)
+                    enc.index("ref:mr", rank - 2, n_d - 2)
+                data_mru.pop(rank)
+                data_mru.insert(0, didx)
+            else:
+                enc.index("ref:d", didx, n_d)
         else:
             if len(plan.data_syms) > 0 and len(plan.all_syms) > len(plan.data_syms):
                 enc.bit("ref:is_d", 0, 250)
             enc.index("ref:a", plan.all_idx[sym], len(plan.all_syms))
 
-    def _put_imm_rv(self, enc: StreamEncoder, rv: RelocValue, plan: SymTablePlan, role: str = "gen") -> None:
+    def _put_imm_rv(self, enc: StreamEncoder, rv: RelocValue, plan: SymTablePlan, role: str = "gen", data_mru: Optional[List[int]] = None) -> None:
         if rv.pos_sym is None or len(plan.all_syms) == 0:
             if len(plan.all_syms) > 0:
                 p0_sym = 1350 if role == "mov" else 1850
@@ -571,7 +610,6 @@ class CX86Coder:
                 signed_cand = sval - 0x100000000
                 if abs(signed_cand) < sval:
                     sval = signed_cand
-            # Role-specific multiple-of-4 fast path for ALU immediates (e.g. `addl $16, %esp`, `subl $192, %edi`)
             if role == "alu" and sval > 0 and sval % 4 == 0:
                 enc.bit("imm:am4", 1, 950)
                 enc.var_uint("imm:aw", (sval // 4) - 1)
@@ -582,7 +620,7 @@ class CX86Coder:
         else:
             p0_sym = 1350 if role == "mov" else 1850
             enc.bit(f"imm:sym:{role}", 1, p0_sym)
-            self._put_data_or_any_sym(enc, rv.pos_sym, plan)
+            self._put_data_or_any_sym(enc, rv.pos_sym, plan, data_mru)
             enc.var_sint("imm:add", rv.const)
 
     def _put_mem_op(self, st: CodeEncoderState, mem: MemOp, plan: SymTablePlan) -> None:
@@ -598,7 +636,6 @@ class CX86Coder:
             and c % 4 == 0 and -64 <= c <= 60
         ):
             enc.uint_bits("mem:mode", MEM_EBP_SLOT, 3)
-            # Common frame offsets: 8(%ebp), 12(%ebp), 16(%ebp), -4(%ebp), -8(%ebp)...
             enc.var_sint("mem:ebp", c // 4)
             return
 
@@ -622,7 +659,7 @@ class CX86Coder:
         if not has_seg and has_sym and c == 0 and mem.base is None and mem.index is None:
             enc.uint_bits("mem:mode", MEM_SYM_DIRECT, 3)
             assert rv.pos_sym is not None
-            self._put_data_or_any_sym(enc, rv.pos_sym, plan)
+            self._put_data_or_any_sym(enc, rv.pos_sym, plan, st.data_mru)
             return
 
         if (
@@ -631,7 +668,7 @@ class CX86Coder:
         ):
             enc.uint_bits("mem:mode", MEM_SYM_INDEX4, 3)
             assert rv.pos_sym is not None
-            self._put_data_or_any_sym(enc, rv.pos_sym, plan)
+            self._put_data_or_any_sym(enc, rv.pos_sym, plan, st.data_mru)
             self._put_r32(st, mem.index)
             return
 
@@ -644,7 +681,7 @@ class CX86Coder:
         if not has_seg and has_sym and mem.base is None and mem.index is None:
             enc.uint_bits("mem:mode", MEM_SYM_OFFSET, 3)
             assert rv.pos_sym is not None
-            self._put_data_or_any_sym(enc, rv.pos_sym, plan)
+            self._put_data_or_any_sym(enc, rv.pos_sym, plan, st.data_mru)
             enc.var_sint("mem:oadd", c)
             return
 
@@ -654,7 +691,7 @@ class CX86Coder:
             enc.index("mem:g_segn", mem.seg.num, 6)
         enc.bit("mem:g_hsym", 1 if has_sym else 0, 1400)
         if has_sym and rv.pos_sym is not None:
-            self._put_data_or_any_sym(enc, rv.pos_sym, plan)
+            self._put_data_or_any_sym(enc, rv.pos_sym, plan, st.data_mru)
         enc.var_sint("mem:g_disp", c)
         enc.bit("mem:g_hb", 1 if mem.base is not None else 0)
         if mem.base is not None:
@@ -674,7 +711,6 @@ class CX86Coder:
             self._put_mem_op(st, op, plan)
 
     def _put_op32_rim(self, st: CodeEncoderState, op: Operand, plan: SymTablePlan, role: str = "gen") -> None:
-        """Encode a 32-bit operand (`Reg32 | Imm | Mem`)."""
         if isinstance(op, RegOp) and op.cls == "R32":
             st.enc.index("rim:k", 0, 3)
             self._put_r32(st, op)
@@ -684,10 +720,10 @@ class CX86Coder:
             if role == "push" and len(plan.all_syms) > 0:
                 if rv.pos_sym is not None and rv.const == 0:
                     st.enc.bit("parg:sym0", 1, 650)
-                    self._put_data_or_any_sym(st.enc, rv.pos_sym, plan)
+                    self._put_data_or_any_sym(st.enc, rv.pos_sym, plan, st.data_mru)
                     return
                 st.enc.bit("parg:sym0", 0, 650)
-            self._put_imm_rv(st.enc, rv, plan, role=role)
+            self._put_imm_rv(st.enc, rv, plan, role=role, data_mru=st.data_mru)
         else:
             assert isinstance(op, MemOp)
             st.enc.index("rim:k", 2, 3)
@@ -699,7 +735,7 @@ class CX86Coder:
             self._put_any_reg(st, op)
         elif isinstance(op, ImmOp):
             st.enc.index("gop:k", 1, 3)
-            self._put_imm_rv(st.enc, self._eval(op.expr), plan)
+            self._put_imm_rv(st.enc, self._eval(op.expr), plan, data_mru=st.data_mru)
         elif isinstance(op, MemOp):
             st.enc.index("gop:k", 2, 3)
             self._put_mem_op(st, op, plan)
@@ -730,21 +766,47 @@ class CX86Coder:
         return None
 
     # -----------------------------------------------------------------------
-    # Candidate Edge Generators for Viterbi Dynamic Programming
+    # Candidate Edges for Viterbi DP (Including Intra-Module Instruction LZ77!)
     # -----------------------------------------------------------------------
 
     def _candidate_edges_at(
-        self, insns: List[Instruction], i: int, plan: SymTablePlan
+        self,
+        insns: List[Instruction],
+        i: int,
+        plan: SymTablePlan,
+        prior_keys: List[tuple],
+        slice_keys: List[tuple],
     ) -> List[Tuple[int, CX86OpEmitter]]:
-        """Return all valid `(next_i, emitter_fn)` CX86 instructions starting at `insns[i]`."""
         n = len(insns)
         cur = insns[i]
         edges: List[Tuple[int, CX86OpEmitter]] = []
 
-        # Always include the 1-instruction encoding `[i -> i+1]`
+        # 0. Single instruction `[i -> i+1]`
         edges.append((i + 1, lambda st, ins=cur: self._emit_single_insn(st, ins, plan)))
 
-        # 1. M_PROLOGUE: `pushl %ebp; movl %esp, %ebp` [+ callee pushes / subl %esp]
+        # 0b. Intra-module Instruction LZ77 (`OP_M_REPEAT`) for matching slice of length >= 2!
+        avail_len = len(prior_keys) + i
+        if avail_len >= 2 and n - i >= 2:
+            avail = prior_keys + slice_keys[:i]
+            k0, k1 = slice_keys[i], slice_keys[i + 1]
+            best_len = 0
+            best_start = -1
+            for s in range(avail_len - 2, -1, -1):
+                if avail[s] == k0 and avail[s + 1] == k1:
+                    lim = min(32, n - i, avail_len - s)
+                    l = 2
+                    while l < lim and avail[s + l] == slice_keys[i + l]:
+                        l += 1
+                    if l > best_len:
+                        best_len = l
+                        best_start = s
+                        if best_len == lim:
+                            break
+            if best_len >= 2:
+                dist = avail_len - best_start
+                edges.append((i + best_len, self._make_repeat_emitter(dist, best_len, avail_len)))
+
+        # 1. M_PROLOGUE
         if (
             i + 1 < n
             and not cur.prefixes and cur.mnemonic == "pushl"
@@ -764,9 +826,6 @@ class CX86Coder:
                 c_imm = self._is_const_imm(insns[j].operands[0])
                 dst_r = insns[j].operands[1]
                 if c_imm is not None and c_imm > 0 and c_imm % 4 == 0 and isinstance(dst_r, RegOp) and dst_r.name == "esp":
-                    # Note: if `subl $N, %esp` is immediately followed by pushes + `call` (an `M_CALL_SEQ`),
-                    # emitting BOTH the shorter prologue `[i -> i+2]` AND longer prologue `[i -> j_full]`
-                    # lets Viterbi DP pick whichever produces fewer total bits!
                     edges.append((i + 2, self._make_prologue_emitter(False, 0, [], False)))
                     sub_bytes = c_imm
                     has_sub = True
@@ -793,7 +852,7 @@ class CX86Coder:
 
             edges.append((j, self._make_prologue_emitter(has_sub, sub_bytes, saved_regs, sub_first)))
 
-        # 2. M_SYS_EXIT: `movl $1, %eax; (movl $code, %ebx | xorl %ebx, %ebx); int $0x80`
+        # 2. M_SYS_EXIT
         if (
             i + 2 < n
             and not cur.prefixes and cur.mnemonic == "movl" and len(cur.operands) == 2
@@ -814,27 +873,27 @@ class CX86Coder:
             ):
                 edges.append((i + 3, self._make_sys_exit_emitter(1, 0)))
 
-        # 3. M_EPILOGUE (>= 2 instructions ending at `ret`)
+        # 3. M_EPILOGUE
         ep_res = self._try_match_epilogue(insns, i)
         if ep_res is not None:
             end_j, eax_mode, add_words, popped_regs, frame_end = ep_res
             edges.append((end_j, self._make_epilogue_emitter(eax_mode, add_words, popped_regs, frame_end)))
 
-        # 4. M_CALL_SEQ (`[subl $pad, %esp] + [pushl]* + call sym [+ addl $clean, %esp]`)
+        # 4. M_CALL_SEQ
         for end_j, pre_w, pushes, csym, clean_w in self._match_call_seqs(insns, i, plan):
             edges.append((end_j, self._make_call_seq_emitter(pre_w, pushes, csym, clean_w, plan)))
 
-        # 5. M_ESP_CALL (`[subl $N, %esp] + (movl/fstp*/movs* ..., k(%esp))+ + call sym [+ addl $M, %esp]`)
+        # 5. M_ESP_CALL
         esp_call = self._try_match_esp_call(insns, i, plan)
         if esp_call is not None:
             end_j, pre_w, slot_items, csym, clean_w = esp_call
             edges.append((end_j, self._make_esp_call_emitter(pre_w, slot_items, csym, clean_w, plan)))
 
-        # 6. M_LOAD_ALU (`movl src1, %reg; <alu>l src2, %reg [+ movl %reg, dst_mem]`)
+        # 6. M_LOAD_ALU
         for end_j, reg_op, src1, alu_id, src2, dst_mem in self._match_load_alu(insns, i):
             edges.append((end_j, self._make_load_alu_emitter(reg_op, src1, alu_id, src2, dst_mem, plan)))
 
-        # 7. M_INC_CMP_JCC (`(incl|decl) %reg; cmpl bound, %reg; j<cc> lbl`)
+        # 7. M_LOOP_LATCH: `(decl %reg; jnz/jz lbl)` OR `((incl|decl) %reg; cmpl bound, %reg; j<cc> lbl)`
         if (
             i + 2 < n
             and not cur.prefixes and cur.mnemonic in ("incl", "decl") and len(cur.operands) == 1
@@ -858,7 +917,21 @@ class CX86Coder:
             assert lbl_sym is not None
             edges.append((i + 3, self._make_inc_cmp_jcc_emitter(is_dec, r_op, bnd_op, cc, lbl_sym, plan)))
 
-        # 8. M_DIV32 (`(cltd; idivl rm32)` or `(xorl %edx, %edx; divl rm32)`)
+        if (
+            i + 1 < n
+            and not cur.prefixes and cur.mnemonic == "decl" and len(cur.operands) == 1
+            and isinstance(cur.operands[0], RegOp) and cur.operands[0].cls == "R32"
+            and not insns[i + 1].prefixes
+            and insns[i + 1].mnemonic in ("jnz", "jne", "jz", "je")
+            and len(insns[i + 1].operands) == 1 and isinstance(insns[i + 1].operands[0], MemOp)
+            and self._is_code_target(insns[i + 1].operands[0], plan)
+        ):
+            is_jz = insns[i + 1].mnemonic in ("jz", "je")
+            lbl_sym = self._eval(insns[i + 1].operands[0].disp).pos_sym
+            assert lbl_sym is not None
+            edges.append((i + 2, self._make_dec_jnz_emitter(cur.operands[0], is_jz, lbl_sym, plan)))
+
+        # 8. M_DIV32
         if i + 1 < n and not cur.prefixes and not insns[i + 1].prefixes and len(insns[i + 1].operands) == 1:
             nxt = insns[i + 1]
             rm_op = nxt.operands[0]
@@ -873,7 +946,7 @@ class CX86Coder:
             ):
                 edges.append((i + 2, self._make_div32_emitter(1, rm_op, plan)))
 
-        # 9. M_CMP_JCC (`cmpl/cmpb op1, op2; j<cc> lbl`)
+        # 9. M_CMP_JCC
         if (
             i + 1 < n
             and not cur.prefixes and cur.mnemonic in ("cmpl", "cmpb") and len(cur.operands) == 2
@@ -888,7 +961,7 @@ class CX86Coder:
             assert lbl_sym is not None
             edges.append((i + 2, self._make_cmp_jcc_emitter(is_byte, cur.operands[0], cur.operands[1], cc, lbl_sym, plan)))
 
-        # 10. M_TEST_JCC (`testl %reg, %reg; j<cc> lbl`)
+        # 10. M_TEST_JCC
         if (
             i + 1 < n
             and not cur.prefixes and cur.mnemonic == "testl" and len(cur.operands) == 2
@@ -904,26 +977,19 @@ class CX86Coder:
             assert lbl_sym is not None
             edges.append((i + 2, self._make_test_jcc_emitter(cur.operands[0], cc, lbl_sym, plan)))
 
-        # 11. M_DEC_JNZ (`decl %reg; jnz/jz lbl`)
-        if (
-            i + 1 < n
-            and not cur.prefixes and cur.mnemonic == "decl" and len(cur.operands) == 1
-            and isinstance(cur.operands[0], RegOp) and cur.operands[0].cls == "R32"
-            and not insns[i + 1].prefixes
-            and insns[i + 1].mnemonic in ("jnz", "jne", "jz", "je")
-            and len(insns[i + 1].operands) == 1 and isinstance(insns[i + 1].operands[0], MemOp)
-            and self._is_code_target(insns[i + 1].operands[0], plan)
-        ):
-            is_jz = insns[i + 1].mnemonic in ("jz", "je")
-            lbl_sym = self._eval(insns[i + 1].operands[0].disp).pos_sym
-            assert lbl_sym is not None
-            edges.append((i + 2, self._make_dec_jnz_emitter(cur.operands[0], is_jz, lbl_sym, plan)))
-
         return edges
 
     # -----------------------------------------------------------------------
-    # Macro Pattern Matchers & Emitter Factories
+    # Macro Emitter Factories
     # -----------------------------------------------------------------------
+
+    def _make_repeat_emitter(self, dist: int, length: int, avail_len: int) -> CX86OpEmitter:
+        def _emit(st: CodeEncoderState) -> None:
+            self._emit_opcode(st, OP_M_REPEAT)
+            # `dist` is in `[2 .. avail_len]` (since `length >= 2` and non-overlapping `start + length <= avail_len`)
+            st.enc.index("rep:d", dist - 2, avail_len - 1)
+            st.enc.var_uint("rep:l", length - 2)
+        return _emit
 
     def _make_prologue_emitter(self, has_sub: bool, sub_bytes: int, saved_regs: List[str], sub_first: bool) -> CX86OpEmitter:
         def _emit(st: CodeEncoderState) -> None:
@@ -981,6 +1047,8 @@ class CX86Coder:
             else:
                 st.enc.bit("call:ceq", 0, 550)
                 st.enc.var_uint("call:cw", clean_w)
+            # ABI dataflow: cdecl functions return in `%eax` -> promote `%eax` (0) to MRU[0]!
+            self._boost_r32(st, 0)
         return _emit
 
     def _make_esp_call_emitter(
@@ -996,15 +1064,14 @@ class CX86Coder:
             st.enc.bit("ec:psub", 1 if pre_w > 0 else 0, 900)
             if pre_w > 0:
                 st.enc.var_uint("ec:psw", pre_w - 1)
-            st.enc.index("ec:n", len(slot_items) - 1, 6)  # 1..6
+            st.enc.index("ec:n", len(slot_items) - 1, 6)
             cur_off = 0
             for kind, off, op_opt in slot_items:
-                # kind 0 (`movl`) is ~75% of stack-slot stores!
                 if kind == 0:
                     st.enc.bit("ec:k0", 1, 600)
                 else:
                     st.enc.bit("ec:k0", 0, 600)
-                    st.enc.uint_bits("ec:kf", kind - 1, 2)  # 1..4 -> 0..3
+                    st.enc.uint_bits("ec:kf", kind - 1, 2)
                 if off == cur_off:
                     st.enc.bit("ec:seq", 1, 350)
                 else:
@@ -1023,6 +1090,7 @@ class CX86Coder:
             else:
                 st.enc.bit("ec:ceq", 0, 700)
                 st.enc.var_uint("ec:cw", clean_w)
+            self._boost_r32(st, 0)
         return _emit
 
     def _make_load_alu_emitter(
@@ -1050,12 +1118,22 @@ class CX86Coder:
         self, is_dec: bool, reg_op: RegOp, bnd_op: Operand, cc: int, lbl_sym: str, plan: SymTablePlan
     ) -> CX86OpEmitter:
         def _emit(st: CodeEncoderState) -> None:
-            self._emit_opcode(st, OP_M_INC_CMP_JCC)
+            self._emit_opcode(st, OP_M_LOOP_LATCH)
+            st.enc.bit("ll:dj", 0, 1024)
             st.enc.bit("icj:dec", 1 if is_dec else 0, 1750)
             self._put_r32(st, reg_op)
             self._put_op32_rim(st, bnd_op, plan, role="alu")
             st.enc.uint_bits("cc", cc, 4)
-            st.enc.index("tgt", plan.code_idx[lbl_sym], len(plan.code_syms))
+            self._put_branch_tgt(st, plan.code_idx[lbl_sym], len(plan.code_syms))
+        return _emit
+
+    def _make_dec_jnz_emitter(self, reg_op: RegOp, is_jz: bool, lbl_sym: str, plan: SymTablePlan) -> CX86OpEmitter:
+        def _emit(st: CodeEncoderState) -> None:
+            self._emit_opcode(st, OP_M_LOOP_LATCH)
+            st.enc.bit("ll:dj", 1, 1024)
+            self._put_r32(st, reg_op)
+            st.enc.bit("dj:jz", 1 if is_jz else 0, 1850)
+            self._put_branch_tgt(st, plan.code_idx[lbl_sym], len(plan.code_syms))
         return _emit
 
     def _make_div32_emitter(self, kind: int, rm_op: Operand, plan: SymTablePlan) -> CX86OpEmitter:
@@ -1063,6 +1141,9 @@ class CX86Coder:
             self._emit_opcode(st, OP_M_DIV32)
             st.enc.bit("div:u", kind)
             self._put_rm32(st, rm_op, plan)
+            # `divl`/`idivl` writes `%edx` (2) and `%eax` (0)
+            self._boost_r32(st, 2)
+            self._boost_r32(st, 0)
         return _emit
 
     def _make_cmp_jcc_emitter(
@@ -1075,7 +1156,7 @@ class CX86Coder:
             if not is_byte:
                 if isinstance(op1, ImmOp) and ((isinstance(op2, RegOp) and op2.cls == "R32") or isinstance(op2, MemOp)):
                     st.enc.uint_bits("cj:sh", 0, 2)
-                    self._put_imm_rv(st.enc, self._eval(op1.expr), plan, role="alu")
+                    self._put_imm_rv(st.enc, self._eval(op1.expr), plan, role="alu", data_mru=st.data_mru)
                     self._put_rm32(st, op2, plan)
                 elif isinstance(op1, RegOp) and op1.cls == "R32" and ((isinstance(op2, RegOp) and op2.cls == "R32") or isinstance(op2, MemOp)):
                     st.enc.uint_bits("cj:sh", 1, 2)
@@ -1092,7 +1173,7 @@ class CX86Coder:
             else:
                 self._put_generic_operand(st, op1, plan)
                 self._put_generic_operand(st, op2, plan)
-            st.enc.index("tgt", plan.code_idx[lbl_sym], len(plan.code_syms))
+            self._put_branch_tgt(st, plan.code_idx[lbl_sym], len(plan.code_syms))
         return _emit
 
     def _make_test_jcc_emitter(self, reg_op: RegOp, cc: int, lbl_sym: str, plan: SymTablePlan) -> CX86OpEmitter:
@@ -1100,16 +1181,12 @@ class CX86Coder:
             self._emit_opcode(st, OP_M_TEST_JCC)
             self._put_r32(st, reg_op)
             st.enc.uint_bits("cc", cc, 4)
-            st.enc.index("tgt", plan.code_idx[lbl_sym], len(plan.code_syms))
+            self._put_branch_tgt(st, plan.code_idx[lbl_sym], len(plan.code_syms))
         return _emit
 
-    def _make_dec_jnz_emitter(self, reg_op: RegOp, is_jz: bool, lbl_sym: str, plan: SymTablePlan) -> CX86OpEmitter:
-        def _emit(st: CodeEncoderState) -> None:
-            self._emit_opcode(st, OP_M_DEC_JNZ)
-            self._put_r32(st, reg_op)
-            st.enc.bit("dj:jz", 1 if is_jz else 0, 1850)
-            st.enc.index("tgt", plan.code_idx[lbl_sym], len(plan.code_syms))
-        return _emit
+    # -----------------------------------------------------------------------
+    # Pattern Matchers
+    # -----------------------------------------------------------------------
 
     def _try_match_epilogue(self, insns: List[Instruction], start: int) -> Optional[Tuple[int, int, int, List[str], int]]:
         n = len(insns)
@@ -1175,7 +1252,6 @@ class CX86Coder:
     def _match_call_seqs(
         self, insns: List[Instruction], start: int, plan: SymTablePlan
     ) -> List[Tuple[int, int, List[Operand], str, int]]:
-        """Return valid `M_CALL_SEQ` matches starting at `start`."""
         n = len(insns)
         j = start
         pre_sub_words = 0
@@ -1217,7 +1293,6 @@ class CX86Coder:
             cv = self._is_const_imm(insns[j].operands[0])
             dst = insns[j].operands[1]
             if cv is not None and cv > 0 and cv % 4 == 0 and isinstance(dst, RegOp) and dst.name == "esp":
-                # Also allow without cleanup in case `addl %esp` belongs to `M_EPILOGUE` right after!
                 res.append((j, pre_sub_words, pushes, rv.pos_sym, 0))
                 clean_words = cv // 4
                 j += 1
@@ -1225,7 +1300,6 @@ class CX86Coder:
         return res
 
     def _is_esp_slot_mem(self, op: Operand) -> Optional[int]:
-        """If `op` is `off(%esp)` with `off in {0, 4, ..., 60}`, return `off`; else None."""
         if not isinstance(op, MemOp) or op.seg is not None or op.index is not None:
             return None
         if op.base is None or op.base.name != "esp":
@@ -1309,7 +1383,6 @@ class CX86Coder:
         src1, reg_op = i0.operands[0], i0.operands[1]
         if not (isinstance(reg_op, RegOp) and reg_op.cls == "R32"):
             return []
-        # Avoid fusing frame prologue `movl %esp, %ebp`
         if isinstance(src1, RegOp) and src1.name == "esp" and reg_op.name == "ebp":
             return []
         if not ((isinstance(src1, RegOp) and src1.cls == "R32") or isinstance(src1, (ImmOp, MemOp))):
@@ -1323,7 +1396,7 @@ class CX86Coder:
         if not ((isinstance(src2, RegOp) and src2.cls == "R32") or isinstance(src2, (ImmOp, MemOp))):
             return []
         alu_id = ALU_OPS[i1.mnemonic[:-1]]
-        if alu_id == 6 and src2 == reg_op:  # `xorl %reg, %reg` right after `movl ..., %reg`
+        if alu_id == 6 and src2 == reg_op:
             return []
 
         matches: List[Tuple[int, RegOp, Operand, int, Operand, Optional[MemOp]]] = [
@@ -1339,7 +1412,7 @@ class CX86Coder:
         return matches
 
     # -----------------------------------------------------------------------
-    # Single-Instruction Emitter (1-op `ret` -> M_EPILOGUE, Tier-1, Tier-2)
+    # Single-Instruction Emitter
     # -----------------------------------------------------------------------
 
     def _emit_single_insn(self, st: CodeEncoderState, insn: Instruction, plan: SymTablePlan) -> None:
@@ -1348,7 +1421,6 @@ class CX86Coder:
         ops = insn.operands
 
         if not insn.prefixes and not insn.indirect:
-            # Standalone `ret` -> `OP_M_EPILOGUE(0, 0, [], 2)`
             if m == "ret" and len(ops) == 0:
                 self._make_epilogue_emitter(0, 0, [], 2)(st)
                 return
@@ -1373,14 +1445,14 @@ class CX86Coder:
 
             if m == "movl" and len(ops) == 2:
                 src, dst = ops[0], ops[1]
-                if isinstance(src, RegOp) and src.cls == "R32" and isinstance(dst, RegOp) and dst.cls == "R32":
+                if isinstance(src, RegOp) and src.cls == "R32" and isinstance(dst, RegOp) and dst.cls == "R32" and src.num != dst.num:
                     self._emit_opcode(st, OP_MOV_RR)
                     self._put_r32(st, src)
-                    self._put_r32(st, dst)
+                    self._put_r32_excl(st, dst, src.num)
                     return
                 if isinstance(src, ImmOp) and isinstance(dst, RegOp) and dst.cls == "R32":
                     self._emit_opcode(st, OP_MOV_IR)
-                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="mov")
+                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="mov", data_mru=st.data_mru)
                     self._put_r32(st, dst)
                     return
                 if isinstance(src, MemOp) and isinstance(dst, RegOp) and dst.cls == "R32":
@@ -1395,7 +1467,7 @@ class CX86Coder:
                     return
                 if isinstance(src, ImmOp) and isinstance(dst, MemOp):
                     self._emit_opcode(st, OP_MOV_IM)
-                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="mov")
+                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="mov", data_mru=st.data_mru)
                     self._put_mem_op(st, dst, plan)
                     return
 
@@ -1406,12 +1478,15 @@ class CX86Coder:
                     self._emit_opcode(st, OP_ALU_RR)
                     enc.uint_bits("alu", alu_id, 3)
                     self._put_r32(st, src)
-                    self._put_r32(st, dst)
+                    if alu_id == 6 and src.num != dst.num:
+                        self._put_r32_excl(st, dst, src.num)
+                    else:
+                        self._put_r32(st, dst)
                     return
                 if isinstance(src, ImmOp) and isinstance(dst, RegOp) and dst.cls == "R32":
                     self._emit_opcode(st, OP_ALU_IR)
                     enc.uint_bits("alu", alu_id, 3)
-                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="alu")
+                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="alu", data_mru=st.data_mru)
                     self._put_r32(st, dst)
                     return
                 if isinstance(src, MemOp) and isinstance(dst, RegOp) and dst.cls == "R32":
@@ -1432,7 +1507,7 @@ class CX86Coder:
                     self._emit_opcode(st, OP_ALU_MEM)
                     enc.uint_bits("alu", alu_id, 3)
                     enc.index("am:dir", 2, 3)
-                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="alu")
+                    self._put_imm_rv(enc, self._eval(src.expr), plan, role="alu", data_mru=st.data_mru)
                     self._put_mem_op(st, dst, plan)
                     return
 
@@ -1469,7 +1544,7 @@ class CX86Coder:
                 assert lbl is not None
                 self._emit_opcode(st, OP_JMP_LOOP)
                 enc.bit("jl:jmp", 1, 450)
-                enc.index("tgt", plan.code_idx[lbl], len(plan.code_syms))
+                self._put_branch_tgt(st, plan.code_idx[lbl], len(plan.code_syms))
                 return
 
             if m in LOOP_TO_IDX and len(ops) == 1 and isinstance(ops[0], MemOp) and self._is_code_target(ops[0], plan):
@@ -1478,7 +1553,7 @@ class CX86Coder:
                 self._emit_opcode(st, OP_JMP_LOOP)
                 enc.bit("jl:jmp", 0, 450)
                 enc.uint_bits("lp:k", LOOP_TO_IDX[m], 2)
-                enc.index("tgt", plan.code_idx[lbl], len(plan.code_syms))
+                self._put_branch_tgt(st, plan.code_idx[lbl], len(plan.code_syms))
                 return
 
             if m.startswith("j") and m[1:] in COND_CODES and len(ops) == 1 and isinstance(ops[0], MemOp) and self._is_code_target(ops[0], plan):
@@ -1486,7 +1561,7 @@ class CX86Coder:
                 assert lbl is not None
                 self._emit_opcode(st, OP_JCC)
                 enc.uint_bits("cc", COND_CODES[m[1:]], 4)
-                enc.index("tgt", plan.code_idx[lbl], len(plan.code_syms))
+                self._put_branch_tgt(st, plan.code_idx[lbl], len(plan.code_syms))
                 return
 
             if m in UNARY32_TO_IDX:
@@ -1514,7 +1589,7 @@ class CX86Coder:
                 if len(ops) == 2 and isinstance(ops[0], ImmOp):
                     self._emit_opcode(st, OP_IMUL)
                     enc.index("im:k", 1, 3)
-                    self._put_imm_rv(enc, self._eval(ops[0].expr), plan, role="alu")
+                    self._put_imm_rv(enc, self._eval(ops[0].expr), plan, role="alu", data_mru=st.data_mru)
                     self._put_r32(st, ops[1])
                     return
                 if len(ops) == 3 and isinstance(ops[0], ImmOp) and (
@@ -1522,7 +1597,7 @@ class CX86Coder:
                 ):
                     self._emit_opcode(st, OP_IMUL)
                     enc.index("im:k", 2, 3)
-                    self._put_imm_rv(enc, self._eval(ops[0].expr), plan, role="alu")
+                    self._put_imm_rv(enc, self._eval(ops[0].expr), plan, role="alu", data_mru=st.data_mru)
                     self._put_rm32(st, ops[1], plan)
                     self._put_r32(st, ops[2])
                     return
@@ -1630,11 +1705,12 @@ class CX86Coder:
         init_state: CodeEncoderState,
         insns: List[Instruction],
         plan: SymTablePlan,
-    ) -> Tuple[List[CX86OpEmitter], CodeEncoderState]:
-        """Find minimum-bit sequence of `CX86OpEmitter`s covering `insns[0..n]` via DP."""
+        prior_keys: List[tuple],
+    ) -> Tuple[List[CX86OpEmitter], CodeEncoderState, List[tuple]]:
         n = len(insns)
+        slice_keys = [self._canon_insn_key(ins) for ins in insns]
         if n == 0:
-            return [], init_state
+            return [], init_state, []
 
         best_cost: List[float] = [1e18] * (n + 1)
         best_state: List[Optional[CodeEncoderState]] = [None] * (n + 1)
@@ -1646,7 +1722,7 @@ class CX86Coder:
         for i in range(n):
             st_i = best_state[i]
             assert st_i is not None
-            for nxt_j, emitter in self._candidate_edges_at(insns, i, plan):
+            for nxt_j, emitter in self._candidate_edges_at(insns, i, plan, prior_keys, slice_keys):
                 cand_st = st_i.clone()
                 emitter(cand_st)
                 c = cand_st.enc.bit_cost
@@ -1657,7 +1733,7 @@ class CX86Coder:
 
         final_st = best_state[n]
         assert final_st is not None
-        return best_path[n], final_st
+        return best_path[n], final_st, slice_keys
 
     # -----------------------------------------------------------------------
     # Section Data Encoder
@@ -1801,12 +1877,10 @@ class CX86Coder:
 
         enc = StreamEncoder(raw_mode=self.raw_bits)
 
-        # 0. Zero-overhead range-coded header flags (~0.25 bits total!)
         enc.bit("hdr:pln", 1 if self.preserve_local_names else 0, 2020)
         enc.bit("hdr:std", 1 if std_layout else 0, 40)
         enc.bit("hdr:main", 1 if default_main else 0, 90)
 
-        # 1. Section presence
         if std_layout:
             sec_names = {s.name for s in sections}
             enc.bit("sh:ro", 1 if ".rodata" in sec_names else 0, 750)
@@ -1819,7 +1893,6 @@ class CX86Coder:
                 put_string_bytes(enc, sec.flags.encode("utf-8"), str_hist)
                 enc.bit("sh:nb", 1 if sec.nobits else 0)
 
-        # 2. Symbol table
         code_start = 1 if default_main else 0
         enc.var_uint("st:ncode", len(plan.code_syms) - code_start)
         for sname in plan.code_syms[code_start:]:
@@ -1831,7 +1904,6 @@ class CX86Coder:
             for sname in plan.data_syms:
                 self._put_sym_meta_and_name(enc, False, sname, str_hist)
 
-        # Sorted delta-coded ABI externals + custom externals!
         enc.var_uint("st:nabi", len(plan.abi_ext_syms))
         prev_abi_idx = 0
         for sname in plan.abi_ext_syms:
@@ -1857,9 +1929,9 @@ class CX86Coder:
                     enc.bit("st:ewk", 1 if meta.binding == "weak" else 0)
                     enc.bit("st:ehd", 1 if meta.visibility == "hidden" else 0)
 
-        # 3. Section bodies
         next_code_lbl_cursor = 0
         next_data_lbl_cursor = 0
+        num_code_secs = sum(1 for s in sections if ("x" in s.flags and not s.nobits))
 
         for sec in sections:
             is_code = "x" in sec.flags and not sec.nobits
@@ -1877,10 +1949,8 @@ class CX86Coder:
 
                 enc.var_uint("ds:nitems", len(data_entries))
                 rem_sec_data_lbls = len(plan.data_syms) - next_data_lbl_cursor
-                for idx_d, (nlbl, ditem) in enumerate(data_entries):
-                    if rem_sec_data_lbls == 0:
-                        pass  # 0 bits when all data labels in module already placed!
-                    else:
+                for nlbl, ditem in data_entries:
+                    if rem_sec_data_lbls > 0:
                         if nlbl == 1:
                             enc.bit("ds:lbl1", 1, 350)
                         else:
@@ -1911,7 +1981,6 @@ class CX86Coder:
                         enc.var_uint("ds:eoflc", pending_lbls - 1)
                         next_data_lbl_cursor += pending_lbls
             else:
-                # Code section: check if there are any inline DataDirectives (e.g. `.balign` inside `.text`)
                 has_inline_data = any(isinstance(it, DataDirective) for it in sec.items)
                 enc.bit("cs:hdata", 1 if has_inline_data else 0, 2030)
 
@@ -1940,21 +2009,23 @@ class CX86Coder:
                     pending_lbls = 0
                 trailing_lbls = pending_lbls
 
+                init_dmru = list(range(len(plan.data_syms)))
+
                 if not has_inline_data:
-                    # FAST FLAT ENUMERATIVE CODE STREAM + VITERBI DP OPTIMAL PARSE!
-                    sim_state = CodeEncoderState(enc.clone(), list(INIT_MRU_R32), 0)
+                    sim_state = CodeEncoderState(enc.clone(), list(INIT_MRU_R32), list(init_dmru), 0, next_code_lbl_cursor)
                     flat_ops: List[Tuple[int, CX86OpEmitter]] = []
+                    prior_keys: List[tuple] = []
                     for nlbl, payload in segments:
                         assert isinstance(payload, list)
-                        emitters, sim_state = self._optimal_parse_block(sim_state, payload, plan)
+                        sim_state.cur_lbl += nlbl
+                        emitters, sim_state, skeys = self._optimal_parse_block(sim_state, payload, plan, prior_keys)
+                        prior_keys.extend(skeys)
                         for e_idx, em in enumerate(emitters):
                             flat_ops.append((nlbl if e_idx == 0 else 0, em))
 
                     total_ops = len(flat_ops)
                     enc.var_uint("cs:ntot", total_ops)
                     sec_code_lbl_total = sum(nl for nl, _ in flat_ops) + trailing_lbls
-                    # Note: if single code section, decoder ALREADY knows `len(plan.code_syms)`!
-                    num_code_secs = sum(1 for s in sections if ("x" in s.flags and not s.nobits))
                     if num_code_secs > 1:
                         enc.var_uint("cs:scl", sec_code_lbl_total)
 
@@ -1964,7 +2035,7 @@ class CX86Coder:
                             enc.var_uint("cs:eoflc", trailing_lbls - 1)
                     inline_lbls_rem = sec_code_lbl_total - trailing_lbls
 
-                    live_state = CodeEncoderState(enc, list(INIT_MRU_R32), 0)
+                    live_state = CodeEncoderState(enc, list(INIT_MRU_R32), list(init_dmru), 0, next_code_lbl_cursor)
                     for op_idx, (nlbl, emitter) in enumerate(flat_ops):
                         rem_slots = total_ops - op_idx
                         if inline_lbls_rem > 0:
@@ -1974,7 +2045,6 @@ class CX86Coder:
                                 if op_idx == 0:
                                     enc.bit("cs:hl0", 1 if nlbl > 0 else 0, 40)
                                 else:
-                                    # Exact memoryless hypergeometric probability P(no label here) = 1 - rem_lbls / rem_slots!
                                     p0_12 = max(32, min(4064, int(round(4096.0 * (1.0 - inline_lbls_rem / rem_slots)))))
                                     enc.bit_exact(1 if nlbl > 0 else 0, p0_12)
                                 if nlbl > 0 and inline_lbls_rem > 1:
@@ -1985,23 +2055,26 @@ class CX86Coder:
                                         enc.index("cs:lm", nlbl - 2, inline_lbls_rem - 1)
                             inline_lbls_rem -= nlbl
                             next_code_lbl_cursor += nlbl
+                            live_state.cur_lbl = next_code_lbl_cursor
 
                         emitter(live_state)
 
                     next_code_lbl_cursor += trailing_lbls
                 else:
-                    # Fallback path when inline DataDirectives (`.balign` etc.) exist inside `.text`
                     enc.var_uint("cs:nseg", len(segments))
-                    live_state = CodeEncoderState(enc, list(INIT_MRU_R32), 0)
+                    live_state = CodeEncoderState(enc, list(INIT_MRU_R32), list(init_dmru), 0, next_code_lbl_cursor)
+                    prior_keys = []
                     for nlbl, payload in segments:
                         enc.var_uint("cs:slbl", nlbl)
                         next_code_lbl_cursor += nlbl
+                        live_state.cur_lbl = next_code_lbl_cursor
                         if isinstance(payload, DataDirective):
                             enc.bit("cs:is_ins", 0, 1024)
                             self._encode_data_directive(enc, payload, plan, str_hist)
                         else:
                             enc.bit("cs:is_ins", 1, 1024)
-                            emitters, _ = self._optimal_parse_block(live_state.clone(), payload, plan)
+                            emitters, _, skeys = self._optimal_parse_block(live_state.clone(), payload, plan, prior_keys)
+                            prior_keys.extend(skeys)
                             enc.var_uint("cs:ncx", len(emitters) - 1)
                             for em in emitters:
                                 em(live_state)
@@ -2019,6 +2092,5 @@ def encode_att_to_cx86(
     preserve_local_names: bool = False,
     raw_bits: bool = False,
 ) -> bytes:
-    """Convenience entry point: parse AT&T assembly string and encode into `.cx86` compact binary."""
     mod = parse_att_assembly(source)
     return CX86Coder(mod, preserve_local_names=preserve_local_names, raw_bits=raw_bits).encode()

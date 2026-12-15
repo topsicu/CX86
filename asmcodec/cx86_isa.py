@@ -63,8 +63,8 @@ OP_ALU_IR           = 13  # <alu8> $imm, %r_dst
 OP_INC_DEC          = 14  # incl/decl reg | mem
 OP_JMP_LOOP         = 15  # jmp | loop | loope | loopne | jecxz local_label
 
-OP_M_DEC_JNZ        = 16  # decl %reg; jnz/jz target
-OP_M_INC_CMP_JCC    = 17  # incl %reg; cmpl bound, %reg; j<cc> target
+OP_M_REPEAT         = 16  # LZ77 intra-module repeat of >= 2 earlier IA-32 instructions!
+OP_M_LOOP_LATCH     = 17  # (decl %reg; jnz/jz lbl) OR ((incl|decl) %reg; cmpl bound, %reg; j<cc> lbl)
 OP_M_DIV32          = 18  # (cltd; idivl rm32) | (xorl %edx, %edx; divl rm32)
 OP_M_SYS_EXIT       = 19  # movl $1, %eax; (movl $code, %ebx | xorl %ebx, %ebx); int $0x80
 
@@ -98,8 +98,8 @@ OPCODE_NAMES: Dict[int, str] = {
     OP_ALU_IR: "ALU_IR",
     OP_INC_DEC: "INC_DEC",
     OP_JMP_LOOP: "JMP_LOOP",
-    OP_M_DEC_JNZ: "M_DEC_JNZ",
-    OP_M_INC_CMP_JCC: "M_INC_CMP_JCC",
+    OP_M_REPEAT: "M_REPEAT",
+    OP_M_LOOP_LATCH: "M_LOOP_LATCH",
     OP_M_DIV32: "M_DIV32",
     OP_M_SYS_EXIT: "M_SYS_EXIT",
     OP_MOV_IM: "MOV_IM",
