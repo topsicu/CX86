@@ -8,10 +8,12 @@ from .x86_isa import (
     BIT_TEST_OPS,
     COND_CODES,
     FPU_MEM_OPS,
+    MMX_PACKED_OPS,
     MOV_EXT_OPS,
     REL8_ONLY_BRANCHES,
     SHIFT_OPS,
     SSE_BINARY_OPS,
+    SSE_CMP_IMM_OPS,
     SSE_MOV_PAIRS,
     UNARY_F6_F7,
     ZERO_OP_INSNS,
@@ -145,7 +147,16 @@ def _build_universal_mnemonic_catalog() -> List[str]:
     for base in ["lea", "push", "pop", "imul", "bsf", "bsr", "popcnt", "lzcnt", "tzcnt",
                  "bt", "bts", "btr", "btc", "shld", "shrd", "bswap"]:
         s.update([base, base + "w", base + "l"])
-    return sorted(s)
+
+    # Keep the original sorted catalogue prefix stable so existing CX86 streams
+    # retain their mnemonic indices. Newly supported fallback forms are appended.
+    base_catalog = sorted(s)
+    extras = [
+        "lret", "lretl", "lretw", "ljmp", "ljmpw", "lcall", "lcallw",
+        *sorted(MMX_PACKED_OPS),
+        *sorted(SSE_CMP_IMM_OPS),
+    ]
+    return base_catalog + [m for m in extras if m not in s]
 
 
 UNIVERSAL_MNEMONICS: List[str] = _build_universal_mnemonic_catalog()
