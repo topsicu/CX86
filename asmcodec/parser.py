@@ -6,6 +6,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .ast_nodes import (
     BinOp,
+    CommonDef,
     DataDirective,
     DotRef,
     EquDef,
@@ -60,8 +61,10 @@ class ParseError(ValueError):
 # ---------------------------------------------------------------------------
 
 def strip_comments_and_split(source: str) -> List[Tuple[int, str]]:
-    """Remove `/* ... */`, `// ...`, `# ...` comments (outside strings/chars)
-    and split statements on newlines or `;` while preserving 1-based line numbers.
+    """Remove comments and split statements on newlines or `;` outside strings.
+
+    Single-quoted GAS character constants (`'a`, `'a'`, `'\n`) are scanned
+    atomically so an unclosed quote never swallows the rest of the file.
     """
     n = len(source)
     i = 0
@@ -70,7 +73,6 @@ def strip_comments_and_split(source: str) -> List[Tuple[int, str]]:
     buf: List[str] = []
     statements: List[Tuple[int, str]] = []
     in_str = False
-    in_chr = False
 
     def flush() -> None:
         s = "".join(buf).strip()
@@ -89,18 +91,6 @@ def strip_comments_and_split(source: str) -> List[Tuple[int, str]]:
                 buf.append(source[i])
             elif c == '"':
                 in_str = False
-            elif c == "\n":
-                line_no += 1
-            i += 1
-            continue
-
-        if in_chr:
-            buf.append(c)
-            if c == "\\" and i + 1 < n:
-                i += 1
-                buf.append(source[i])
-            elif c == "'":
-                in_chr = False
             elif c == "\n":
                 line_no += 1
             i += 1
@@ -134,9 +124,24 @@ def strip_comments_and_split(source: str) -> List[Tuple[int, str]]:
         if c == "'":
             if not "".join(buf).strip():
                 stmt_start_line = line_no
-            in_chr = True
             buf.append(c)
             i += 1
+            if i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    buf.append(source[i])
+                    i += 1
+                    buf.append(source[i])
+                    if source[i] == "\n":
+                        line_no += 1
+                    i += 1
+                else:
+                    buf.append(source[i])
+                    if source[i] == "\n":
+                        line_no += 1
+                    i += 1
+            if i < n and source[i] == "'":
+                buf.append("'")
+                i += 1
             continue
 
         if c == "\n":
@@ -172,7 +177,6 @@ _SIMPLE_ESCAPES = {
     "b": 0x08,
     "f": 0x0C,
     "v": 0x0B,
-    "a": 0x07,
     "\\": 0x5C,
     '"': 0x22,
     "'": 0x27,
@@ -181,8 +185,7 @@ _SIMPLE_ESCAPES = {
 
 
 def decode_escaped_bytes(raw_inside_quotes: str) -> bytes:
-    """Decode GAS string contents into raw UTF-8/byte sequence."""
-    # First encode UTF-8 characters literally while parsing backslash escapes
+    """Decode GAS string-literal contents into raw bytes."""
     out = bytearray()
     i = 0
     n = len(raw_inside_quotes)
@@ -197,28 +200,32 @@ def decode_escaped_bytes(raw_inside_quotes: str) -> bytes:
             out.append(0x5C)
             break
         esc = raw_inside_quotes[i]
-        # Octal escape \0 .. \377
-        if esc in "01234567":
-            oct_digits = esc
+        # GAS accepts octal digits 0-9 in base-8 accumulation (compat quirk).
+        if esc in "0123456789":
+            digits = esc
             i += 1
             for _ in range(2):
-                if i < n and raw_inside_quotes[i] in "01234567":
-                    oct_digits += raw_inside_quotes[i]
+                if i < n and raw_inside_quotes[i] in "0123456789":
+                    digits += raw_inside_quotes[i]
                     i += 1
                 else:
                     break
-            out.append(int(oct_digits, 8) & 0xFF)
+            val = 0
+            for d in digits:
+                val = val * 8 + int(d)
+            out.append(val & 0xFF)
             continue
-        # Hex escape \xHH
+        # Hex escape: all following hex digits are consumed, then truncated.
         if esc in ("x", "X"):
             i += 1
-            hex_digits = ""
-            while i < n and raw_inside_quotes[i] in "0123456789abcdefABCDEF" and len(hex_digits) < 2:
-                hex_digits += raw_inside_quotes[i]
+            digits = ""
+            while i < n and raw_inside_quotes[i] in "0123456789abcdefABCDEF":
+                digits += raw_inside_quotes[i]
                 i += 1
-            if not hex_digits:
-                raise ParseError("Invalid \\x escape in string literal")
-            out.append(int(hex_digits, 16) & 0xFF)
+            if digits:
+                out.append(int(digits, 16) & 0xFF)
+            else:
+                out.append(0)
             continue
         if esc in _SIMPLE_ESCAPES:
             out.append(_SIMPLE_ESCAPES[esc])
@@ -226,6 +233,50 @@ def decode_escaped_bytes(raw_inside_quotes: str) -> bytes:
             continue
         out.extend(esc.encode("utf-8"))
         i += 1
+    return bytes(out)
+
+
+def parse_string_literal_argument(raw: str, line_no: int = 0) -> bytes:
+    """Parse one comma-separated `.ascii`/`.asciz` argument.
+
+    GNU as concatenates adjacent string literals in one argument:
+    `.asciz "a" "b"` is the single NUL-terminated string `ab`.
+    """
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    found = False
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if raw[i] != '"':
+            raise ParseError(f"Line {line_no}: Expected string literal in `{raw}`")
+        found = True
+        i += 1
+        content: List[str] = []
+        while i < n:
+            c = raw[i]
+            if c == "\\":
+                if i + 1 >= n:
+                    content.append(c)
+                    i += 1
+                    break
+                content.append(c)
+                content.append(raw[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                break
+            content.append(c)
+            i += 1
+        if i >= n or raw[i] != '"':
+            raise ParseError(f"Line {line_no}: Unterminated string literal in `{raw}`")
+        out.extend(decode_escaped_bytes("".join(content)))
+        i += 1
+    if not found:
+        raise ParseError(f"Line {line_no}: Expected string literal in `{raw}`")
     return bytes(out)
 
 
@@ -284,11 +335,13 @@ class _ExprTokenizer:
         section: str,
         item_index: int,
         resolve_num_label: Optional[Callable[[int, str], str]] = None,
+        order: int = -1,
     ) -> None:
         self.text = text
         self.section = section
         self.item_index = item_index
         self.resolve_num_label = resolve_num_label
+        self.order = order
         self.tokens = self._tokenize(text)
         self.pos = 0
 
@@ -301,16 +354,16 @@ class _ExprTokenizer:
                 i += 1
                 continue
             # Two-char operators
-            if i + 1 < n and s[i : i + 2] in ("<<", ">>"):
+            if i + 1 < n and s[i : i + 2] in ("<<", ">>", "<=", ">=", "==", "!=", "&&", "||"):
                 toks.append(("OP", s[i : i + 2]))
                 i += 2
                 continue
             # Single-char operators / parens
-            if s[i] in "+-*/%&|^~!()":
+            if s[i] in "+-*/%&|^~!()<>":
                 toks.append(("OP", s[i]))
                 i += 1
                 continue
-            # Character literal: 'a', '\n', or GAS single-quote 'x
+            # GAS character literal: `'c` or `'c'`; only documented escapes apply.
             if s[i] == "'":
                 i += 1
                 if i >= n:
@@ -319,18 +372,13 @@ class _ExprTokenizer:
                     i += 1
                     if i >= n:
                         raise ParseError(f"Unterminated char escape in `{s}`")
-                    raw_esc = "\\" + s[i]
+                    esc = s[i]
                     i += 1
-                    if raw_esc[1] in "01234567":
-                        while i < n and s[i] in "01234567" and len(raw_esc) < 4:
-                            raw_esc += s[i]
-                            i += 1
-                    elif raw_esc[1] in ("x", "X"):
-                        while i < n and s[i] in "0123456789abcdefABCDEF" and len(raw_esc) < 4:
-                            raw_esc += s[i]
-                            i += 1
-                    b = decode_escaped_bytes(raw_esc)
-                    val = b[0] if b else 0
+                    cmap = {
+                        "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D,
+                        "t": 0x09, '"': 0x22, "'": 0x27, "\\": 0x5C,
+                    }
+                    val = cmap.get(esc, ord(esc))
                 else:
                     val = ord(s[i])
                     i += 1
@@ -348,7 +396,7 @@ class _ExprTokenizer:
                     toks.append(("INT", int(s[start:i].replace("_", ""), 16)))
                     continue
                 if s[i] == "0" and i + 1 < n and s[i + 1] in ("b", "B"):
-                    # Distinguish 0b1010 binary literal vs numeric local label `0b`!
+                    # Distinguish 0b1010 binary literal vs numeric local label `0b`.
                     j = i + 2
                     while j < n and s[j] in "01_":
                         j += 1
@@ -401,50 +449,62 @@ def parse_expr(
     section: str = ".text",
     item_index: int = 0,
     resolve_num_label: Optional[Callable[[int, str], str]] = None,
+    order: int = -1,
 ) -> Expr:
+    """Parse a GAS expression using GNU as operator precedence.
+
+    Precedence (low to high): `||`, `&&`, comparisons, `+ -`, bitwise
+    `| ^ & !` (infix `!` is `lhs | ~rhs`), `* / % << >>`, unary `+ - ~ !`.
+    """
     text = text.strip()
     if not text:
         raise ParseError("Empty expression")
-    tz = _ExprTokenizer(text, section, item_index, resolve_num_label)
+    tz = _ExprTokenizer(text, section, item_index, resolve_num_label, order)
 
-    def parse_or() -> Expr:
-        node = parse_xor()
-        while tz.peek() == ("OP", "|"):
+    def parse_logical_or() -> Expr:
+        node = parse_logical_and()
+        while tz.peek() == ("OP", "||"):
             tz.consume()
-            node = BinOp("|", node, parse_xor())
+            node = BinOp("||", node, parse_logical_and())
         return node
 
-    def parse_xor() -> Expr:
-        node = parse_and()
-        while tz.peek() == ("OP", "^"):
+    def parse_logical_and() -> Expr:
+        node = parse_cmp()
+        while tz.peek() == ("OP", "&&"):
             tz.consume()
-            node = BinOp("^", node, parse_and())
+            node = BinOp("&&", node, parse_cmp())
         return node
 
-    def parse_and() -> Expr:
-        node = parse_shift()
-        while tz.peek() == ("OP", "&"):
-            tz.consume()
-            node = BinOp("&", node, parse_shift())
-        return node
-
-    def parse_shift() -> Expr:
+    def parse_cmp() -> Expr:
         node = parse_add()
-        while tz.peek() in (("OP", "<<"), ("OP", ">>")):
+        while tz.peek() in (
+            ("OP", "=="), ("OP", "!="), ("OP", "<"),
+            ("OP", "<="), ("OP", ">"), ("OP", ">="),
+        ):
             op = str(tz.consume()[1])
             node = BinOp(op, node, parse_add())
         return node
 
     def parse_add() -> Expr:
-        node = parse_mul()
+        node = parse_bitwise()
         while tz.peek() in (("OP", "+"), ("OP", "-")):
             op = str(tz.consume()[1])
-            node = BinOp(op, node, parse_mul())
+            node = BinOp(op, node, parse_bitwise())
         return node
 
-    def parse_mul() -> Expr:
+    def parse_bitwise() -> Expr:
+        node = parse_mul_shift()
+        while tz.peek() in (("OP", "|"), ("OP", "^"), ("OP", "&"), ("OP", "!")):
+            op = str(tz.consume()[1])
+            node = BinOp(op, node, parse_mul_shift())
+        return node
+
+    def parse_mul_shift() -> Expr:
         node = parse_unary()
-        while tz.peek() in (("OP", "*"), ("OP", "/"), ("OP", "%")):
+        while tz.peek() in (
+            ("OP", "*"), ("OP", "/"), ("OP", "%"),
+            ("OP", "<<"), ("OP", ">>"),
+        ):
             op = str(tz.consume()[1])
             node = BinOp(op, node, parse_unary())
         return node
@@ -461,7 +521,7 @@ def parse_expr(
             raise ParseError(f"Unexpected end of expression in `{text}`")
         if tok == ("OP", "("):
             tz.consume()
-            inner = parse_or()
+            inner = parse_logical_or()
             if tz.peek() != ("OP", ")"):
                 raise ParseError(f"Missing `)` in expression `{text}`")
             tz.consume()
@@ -472,10 +532,10 @@ def parse_expr(
         if kind == "DOT":
             return DotRef(section, item_index)
         if kind == "SYM":
-            return SymRef(str(val))
+            return SymRef(str(val), order)
         raise ParseError(f"Unexpected token `{val}` in expression `{text}`")
 
-    res = parse_or()
+    res = parse_logical_or()
     if tz.peek() is not None:
         raise ParseError(f"Trailing token `{tz.peek()}` in expression `{text}`")
     return res
@@ -485,18 +545,26 @@ def parse_expr(
 # Expression Evaluator
 # ---------------------------------------------------------------------------
 
+EquMap = Dict[str, object]
+
+
+def _equ_list(equ_map: EquMap, name: str) -> List[EquDef]:
+    v = equ_map.get(name)
+    if v is None:
+        return []
+    if isinstance(v, list):
+        return v
+    return [v]  # type: ignore[list-item]
+
+
 def eval_expr(
     expr: Expr,
     sym_positions: Dict[str, Tuple[str, int]],
     item_offsets: Dict[Tuple[str, int], int],
-    equ_map: Dict[str, EquDef],
+    equ_map: EquMap,
     _visiting: Optional[set] = None,
 ) -> RelocValue:
-    """Evaluate an Expr given current section item offsets and `.equ` definitions.
-    - If a symbol is an `.equ`, expands it recursively.
-    - If `pos_sym - neg_sym` have positions in the SAME section, collapses their
-      difference into an integer constant!
-    """
+    """Evaluate an `Expr` given symbol positions, `.` offsets and `.equ` history."""
     if _visiting is None:
         _visiting = set()
 
@@ -506,20 +574,28 @@ def eval_expr(
     if isinstance(expr, DotRef):
         key = (expr.section, expr.item_index)
         if key in item_offsets:
-            # Represent `.` as synthetic symbol `@dot:sec:idx` so `. - label` resolves!
             dot_sym = f"@dot:{expr.section}:{expr.item_index}"
             return RelocValue(const=0, pos_sym=dot_sym)
         raise ParseError(f"Unresolved `.` location at {key}")
 
     if isinstance(expr, SymRef):
         name = expr.name
-        if name in equ_map:
-            if name in _visiting:
+        defs = _equ_list(equ_map, name)
+        if defs:
+            selected: EquDef
+            if len(defs) == 1:
+                selected = defs[0]
+            elif expr.order < 0:
+                selected = defs[-1]
+            else:
+                priors = [d for d in defs if d.order < expr.order]
+                selected = priors[-1] if priors else defs[0]
+            token = id(selected)
+            if token in _visiting:
                 raise ParseError(f"Circular `.equ` definition involving `{name}`")
-            _visiting.add(name)
-            eq = equ_map[name]
-            val = eval_expr(eq.expr, sym_positions, item_offsets, equ_map, _visiting)
-            _visiting.remove(name)
+            _visiting.add(token)
+            val = eval_expr(selected.expr, sym_positions, item_offsets, equ_map, _visiting)
+            _visiting.remove(token)
             return val
         return RelocValue(const=0, pos_sym=name)
 
@@ -560,10 +636,11 @@ def eval_expr(
         l = _collapse(eval_expr(expr.left, sym_positions, item_offsets, equ_map, _visiting))
         r = _collapse(eval_expr(expr.right, sym_positions, item_offsets, equ_map, _visiting))
         op = expr.op
-        if op == "+":
+        if op in ("+", "-"):
+            if op == "-":
+                r = RelocValue(-r.const, r.neg_sym, r.pos_sym)
             pos_list = [s for s in (l.pos_sym, r.pos_sym) if s]
             neg_list = [s for s in (l.neg_sym, r.neg_sym) if s]
-            # Cancel matching pairs or same-section pairs
             c = l.const + r.const
             rem_pos = list(pos_list)
             rem_neg = list(neg_list)
@@ -581,32 +658,7 @@ def eval_expr(
                 if not matched:
                     i += 1
             if len(rem_pos) > 1 or len(rem_neg) > 1:
-                raise ParseError("Cannot add multiple unrelated symbols in expression")
-            return _collapse(RelocValue(c, rem_pos[0] if rem_pos else None, rem_neg[0] if rem_neg else None))
-
-        if op == "-":
-            neg_r = RelocValue(-r.const, r.neg_sym, r.pos_sym)
-            # Reuse '+' logic via synthetic BinOp constant path
-            pos_list = [s for s in (l.pos_sym, neg_r.pos_sym) if s]
-            neg_list = [s for s in (l.neg_sym, neg_r.neg_sym) if s]
-            c = l.const + neg_r.const
-            rem_pos = list(pos_list)
-            rem_neg = list(neg_list)
-            i = 0
-            while i < len(rem_pos):
-                matched = False
-                for j in range(len(rem_neg)):
-                    cand = _collapse(RelocValue(0, rem_pos[i], rem_neg[j]))
-                    if cand.is_const:
-                        c += cand.const
-                        rem_pos.pop(i)
-                        rem_neg.pop(j)
-                        matched = True
-                        break
-                if not matched:
-                    i += 1
-            if len(rem_pos) > 1 or len(rem_neg) > 1:
-                raise ParseError("Cannot subtract unrelated symbols across sections")
+                raise ParseError("Cannot combine unrelated symbols in expression")
             return _collapse(RelocValue(c, rem_pos[0] if rem_pos else None, rem_neg[0] if rem_neg else None))
 
         if not (l.is_const and r.is_const):
@@ -614,12 +666,15 @@ def eval_expr(
         lv, rv = l.const, r.const
         if op == "*":
             return RelocValue(lv * rv)
-        if op == "/":
+        if op in ("/", "%"):
             if rv == 0:
                 raise ParseError("Division by zero in assembly expression")
-            return RelocValue(int(lv / rv))
-        if op == "%":
-            return RelocValue(lv - int(lv / rv) * rv)
+            q = abs(lv) // abs(rv)
+            if (lv < 0) != (rv < 0):
+                q = -q
+            if op == "/":
+                return RelocValue(q)
+            return RelocValue(lv - q * rv)
         if op == "<<":
             return RelocValue(lv << rv)
         if op == ">>":
@@ -630,6 +685,19 @@ def eval_expr(
             return RelocValue(lv | rv)
         if op == "^":
             return RelocValue(lv ^ rv)
+        if op == "!":
+            return RelocValue(lv | ~rv)
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            res = {
+                "==": lv == rv, "!=": lv != rv,
+                "<": lv < rv, "<=": lv <= rv,
+                ">": lv > rv, ">=": lv >= rv,
+            }[op]
+            return RelocValue(-1 if res else 0)
+        if op == "&&":
+            return RelocValue(1 if (lv != 0 and rv != 0) else 0)
+        if op == "||":
+            return RelocValue(1 if (lv != 0 or rv != 0) else 0)
         raise ParseError(f"Unknown binary operator `{op}`")
 
     raise ParseError(f"Unsupported Expr type: {type(expr)}")
@@ -699,11 +767,20 @@ def parse_register(token: str) -> RegOp:
     return REGISTERS[rname]
 
 
+def _looks_like_register_parens(inside: str) -> bool:
+    """True only when `(...)` is an AT&T address list, not `(expr % expr)`."""
+    for m in re.finditer(r"%\s*([a-zA-Z][a-zA-Z0-9]*)", inside):
+        if m.group(1).lower() in REGISTERS:
+            return True
+    return False
+
+
 def parse_operand(
     raw: str,
     section: str,
     item_index: int,
     resolve_num_label: Optional[Callable[[int, str], str]] = None,
+    order: int = -1,
 ) -> Tuple[Operand, bool]:
     """Parse a single AT&T operand. Returns `(operand, is_indirect)`."""
     s = raw.strip()
@@ -714,7 +791,7 @@ def parse_operand(
 
     # Immediate `$expr`
     if s.startswith("$"):
-        return ImmOp(parse_expr(s[1:].strip(), section, item_index, resolve_num_label)), indirect
+        return ImmOp(parse_expr(s[1:].strip(), section, item_index, resolve_num_label, order)), indirect
 
     # Pure register `%eax`, `%st(1)`, `%xmm0` (but NOT `%gs:0x14` segment override!)
     if s.startswith("%") and ":" not in s:
@@ -751,10 +828,10 @@ def parse_operand(
                     break
         if open_idx >= 0:
             inside = s[open_idx + 1 : -1].strip()
-            if "%" in inside or "," in inside:
+            if _looks_like_register_parens(inside):
                 disp_str = s[:open_idx].strip()
                 if disp_str:
-                    disp_expr = parse_expr(disp_str, section, item_index, resolve_num_label)
+                    disp_expr = parse_expr(disp_str, section, item_index, resolve_num_label, order)
                 parts = [p.strip() for p in inside.split(",")]
                 if len(parts) > 3:
                     raise ParseError(f"Too many components in memory operand `{raw}`")
@@ -770,7 +847,7 @@ def parse_operand(
                 return MemOp(disp=disp_expr, base=base_reg, index=index_reg, scale=scale, seg=seg_reg), indirect
 
     # Otherwise, bare displacement / symbol expression
-    disp_expr = parse_expr(s, section, item_index, resolve_num_label) if s else IntLit(0)
+    disp_expr = parse_expr(s, section, item_index, resolve_num_label, order) if s else IntLit(0)
     return MemOp(disp=disp_expr, base=None, index=None, scale=1, seg=seg_reg), indirect
 
 
@@ -778,7 +855,7 @@ def parse_operand(
 # Main AT&T Module Parser
 # ---------------------------------------------------------------------------
 
-_LABEL_RE = re.compile(r"^([0-9]+|[a-zA-Z_.$][a-zA-Z0-9_.$]*):(.*)$")
+_LABEL_RE = re.compile(r"^([0-9]+|[a-zA-Z_.$][a-zA-Z0-9_.$]*)\s*:(.*)$")
 _ASSIGN_RE = re.compile(r"^([a-zA-Z_.$][a-zA-Z0-9_.$]*)\s*=\s*(.+)$")
 
 
@@ -786,7 +863,10 @@ def parse_att_assembly(source: str) -> ModuleIR:
     """Parse an AT&T x86-32 assembly file into a universal `ModuleIR`."""
     raw_stmts = strip_comments_and_split(source)
     module = ModuleIR()
+    # GNU as always emits the standard .text/.data/.bss sections, even when empty.
     cur_sec: SectionIR = module.get_or_create_section(".text")
+    module.get_or_create_section(".data")
+    module.get_or_create_section(".bss")
 
     # Pre-scan numeric local labels (`1:`, `2:`) in order so `1b` and `1f` resolve accurately
     # Each statement index gets mapped to the count of definitions seen so far for each digit label.
@@ -825,7 +905,33 @@ def parse_att_assembly(source: str) -> ModuleIR:
                 raise ParseError(f"Forward numeric label `{num_id}f` has no following `{num_id}:`")
             return f".Lnum_{num_id}_{seen}"
 
+    defined_labels: set[str] = set()
+    equ_kinds: Dict[str, str] = {}
+    order_counter = 0
+
+    def add_equ(sym_name: str, expr: Expr, kind: str, line_no: int, cur_order: int) -> None:
+        if sym_name in defined_labels:
+            raise ParseError(f"Line {line_no}: symbol `{sym_name}` is already defined")
+        prev = equ_kinds.get(sym_name)
+        if (kind == "equiv" or prev == "equiv") and prev is not None:
+            raise ParseError(f"Line {line_no}: symbol `{sym_name}` is already defined")
+        equ_kinds[sym_name] = kind
+        module.equs.append(
+            EquDef(
+                name=sym_name,
+                expr=expr,
+                section=cur_sec.name,
+                item_index=len(cur_sec.items),
+                line_no=line_no,
+                order=cur_order,
+                is_equiv=(kind == "equiv"),
+            )
+        )
+
     for line_no, s in expanded_lines:
+        order_counter += 1
+        cur_order = order_counter
+
         # Label definition
         if s.endswith(":") and " " not in s and "\t" not in s and '"' not in s:
             lbl = s[:-1]
@@ -836,23 +942,16 @@ def parse_att_assembly(source: str) -> ModuleIR:
                 lbl = f".Lnum_{d}_{idx}"
             cur_sec.items.append(LabelDef(name=lbl, line_no=line_no))
             module.ensure_sym_meta(lbl)
+            defined_labels.add(lbl)
             continue
 
-        # Direct assignment `sym = expr`
+        # Direct assignment `sym = expr` (also `.Lfoo = expr`)
         m_assign = _ASSIGN_RE.match(s)
-        if m_assign and not s.startswith(".") and '"' not in s.split("=", 1)[0]:
+        if m_assign and '"' not in s.split("=", 1)[0]:
             sym_name = m_assign.group(1).strip()
             expr_str = m_assign.group(2).strip()
-            expr = parse_expr(expr_str, cur_sec.name, len(cur_sec.items), resolve_num_label)
-            module.equs.append(
-                EquDef(
-                    name=sym_name,
-                    expr=expr,
-                    section=cur_sec.name,
-                    item_index=len(cur_sec.items),
-                    line_no=line_no,
-                )
-            )
+            expr = parse_expr(expr_str, cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order)
+            add_equ(sym_name, expr, "set", line_no, cur_order)
             continue
 
         # Directives
@@ -867,32 +966,52 @@ def parse_att_assembly(source: str) -> ModuleIR:
 
             if direc == ".section":
                 sec_args = split_top_level_commas(arg_str)
-                sec_name = sec_args[0].strip()
+                sec_name = sec_args[0].strip().strip('"')
                 flags: Optional[str] = None
                 nobits: Optional[bool] = None
-                if len(sec_args) >= 2 and sec_args[1].startswith('"') and sec_args[1].endswith('"'):
-                    flags = sec_args[1][1:-1]
-                if any("@nobits" in a or "%nobits" in a for a in sec_args[1:]):
-                    nobits = True
-                cur_sec = module.get_or_create_section(sec_name, flags=flags, nobits=nobits)
+                entsize = 0
+                for arg in sec_args[1:]:
+                    st = arg.strip()
+                    if not st:
+                        continue
+                    if len(st) >= 2 and st.startswith('"') and st.endswith('"'):
+                        flags = st[1:-1]
+                    elif st in ("@nobits", "%nobits"):
+                        nobits = True
+                    elif st.startswith("@") or st.startswith("%"):
+                        continue
+                    else:
+                        try:
+                            entsize = int(st, 0)
+                        except ValueError:
+                            pass
+                cur_sec = module.get_or_create_section(
+                    sec_name, flags=flags, nobits=nobits, entsize=entsize
+                )
                 continue
 
             if direc in (".globl", ".global"):
                 for sym in split_top_level_commas(arg_str):
                     if sym:
-                        module.ensure_sym_meta(sym).binding = "global"
+                        meta = module.ensure_sym_meta(sym)
+                        meta.binding = "global"
+                        meta.binding_explicit = True
                 continue
 
             if direc == ".local":
                 for sym in split_top_level_commas(arg_str):
                     if sym:
-                        module.ensure_sym_meta(sym).binding = "local"
+                        meta = module.ensure_sym_meta(sym)
+                        meta.binding = "local"
+                        meta.binding_explicit = True
                 continue
 
             if direc == ".weak":
                 for sym in split_top_level_commas(arg_str):
                     if sym:
-                        module.ensure_sym_meta(sym).binding = "weak"
+                        meta = module.ensure_sym_meta(sym)
+                        meta.binding = "weak"
+                        meta.binding_explicit = True
                 continue
 
             if direc == ".hidden":
@@ -911,10 +1030,20 @@ def parse_att_assembly(source: str) -> ModuleIR:
                         meta.sym_type = "object"
                 continue
 
-            if direc in (".size", ".file", ".ident", ".cfi_startproc", ".cfi_endproc",
-                         ".cfi_def_cfa_offset", ".cfi_offset", ".cfi_def_cfa_register",
-                         ".cfi_restore", ".cfi_def_cfa", ".code32", ".att_syntax"):
-                # Compiler metadata directives safely ignored
+            if direc == ".size":
+                targs = split_top_level_commas(arg_str)
+                if len(targs) >= 2:
+                    meta = module.ensure_sym_meta(targs[0])
+                    meta.size_expr = parse_expr(
+                        targs[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                continue
+
+            if direc == ".extern" or direc.startswith(".cfi_"):
+                # Compiler metadata / compatibility directives safely ignored
+                continue
+
+            if direc in (".file", ".ident", ".code32", ".att_syntax"):
                 continue
 
             if direc in (".equ", ".set", ".equiv"):
@@ -922,16 +1051,8 @@ def parse_att_assembly(source: str) -> ModuleIR:
                 if len(eq_args) != 2:
                     raise ParseError(f"Line {line_no}: `{direc}` expects `symbol, expr`, got `{arg_str}`")
                 sym_name = eq_args[0].strip()
-                expr = parse_expr(eq_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label)
-                module.equs.append(
-                    EquDef(
-                        name=sym_name,
-                        expr=expr,
-                        section=cur_sec.name,
-                        item_index=len(cur_sec.items),
-                        line_no=line_no,
-                    )
-                )
+                expr = parse_expr(eq_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order)
+                add_equ(sym_name, expr, direc[1:], line_no, cur_order)
                 continue
 
             if direc in (".byte", ".word", ".short", ".hword", ".value", ".long", ".int", ".quad"):
@@ -946,7 +1067,7 @@ def parse_att_assembly(source: str) -> ModuleIR:
                     ".quad": "quad",
                 }
                 exprs = [
-                    parse_expr(a, cur_sec.name, len(cur_sec.items), resolve_num_label)
+                    parse_expr(a, cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order)
                     for a in split_top_level_commas(arg_str)
                     if a
                 ]
@@ -961,35 +1082,123 @@ def parse_att_assembly(source: str) -> ModuleIR:
 
             if direc in (".ascii", ".asciz", ".string"):
                 kind = "ascii" if direc == ".ascii" else "asciz"
-                strs: List[bytes] = []
-                for lit in split_top_level_commas(arg_str):
-                    if not (len(lit) >= 2 and lit.startswith('"') and lit.endswith('"')):
-                        raise ParseError(f"Line {line_no}: Expected string literal in `{s}`")
-                    strs.append(decode_escaped_bytes(lit[1:-1]))
+                strs = [
+                    parse_string_literal_argument(lit, line_no)
+                    for lit in split_top_level_commas(arg_str)
+                    if lit.strip()
+                ]
                 cur_sec.items.append(DataDirective(kind=kind, values=strs, line_no=line_no))
                 continue
 
             if direc in (".space", ".skip", ".zero"):
                 sp_args = split_top_level_commas(arg_str)
-                sz_expr = parse_expr(sp_args[0], cur_sec.name, len(cur_sec.items), resolve_num_label)
-                fill_val = 0
+                if not sp_args or not sp_args[0]:
+                    raise ParseError(f"Line {line_no}: `{direc}` requires a size")
+                sz_expr = parse_expr(sp_args[0], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order)
+                fill_expr: Optional[Expr] = None
                 if direc != ".zero" and len(sp_args) >= 2 and sp_args[1]:
-                    fill_expr = parse_expr(sp_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label)
-                    if isinstance(fill_expr, IntLit):
-                        fill_val = fill_expr.value & 0xFF
-                cur_sec.items.append(DataDirective(kind="space", values=[sz_expr, fill_val], line_no=line_no))
+                    fill_expr = parse_expr(
+                        sp_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                cur_sec.items.append(
+                    DataDirective(kind="space", values=[sz_expr, fill_expr], line_no=line_no)
+                )
                 continue
 
             if direc in (".balign", ".align", ".p2align"):
                 al_args = split_top_level_commas(arg_str)
-                al_expr = parse_expr(al_args[0], cur_sec.name, len(cur_sec.items), resolve_num_label)
-                fill_opt: Optional[int] = None
+                if not al_args or not al_args[0]:
+                    raise ParseError(f"Line {line_no}: `{direc}` requires an alignment")
+                if len(al_args) > 3:
+                    raise ParseError(f"Line {line_no}: Too many arguments to `{direc}`")
+                al_expr = parse_expr(al_args[0], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order)
+                fill_expr = None
                 if len(al_args) >= 2 and al_args[1]:
-                    fe = parse_expr(al_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label)
-                    if isinstance(fe, IntLit):
-                        fill_opt = fe.value & 0xFF
+                    fill_expr = parse_expr(
+                        al_args[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                maxskip_expr = None
+                if len(al_args) >= 3 and al_args[2]:
+                    maxskip_expr = parse_expr(
+                        al_args[2], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
                 kind = "p2align" if direc == ".p2align" else "balign"
-                cur_sec.items.append(DataDirective(kind=kind, values=[al_expr, fill_opt], line_no=line_no))
+                cur_sec.items.append(
+                    DataDirective(
+                        kind=kind,
+                        values=[al_expr, fill_expr, maxskip_expr],
+                        line_no=line_no,
+                    )
+                )
+                continue
+
+            if direc == ".fill":
+                fargs = split_top_level_commas(arg_str)
+                if not fargs or not fargs[0]:
+                    raise ParseError(f"Line {line_no}: `.fill` requires a repeat count")
+                repeat_expr = parse_expr(
+                    fargs[0], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                )
+                size_expr = IntLit(1)
+                value_expr = IntLit(0)
+                if len(fargs) >= 2 and fargs[1]:
+                    size_expr = parse_expr(
+                        fargs[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                if len(fargs) >= 3 and fargs[2]:
+                    value_expr = parse_expr(
+                        fargs[2], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                cur_sec.items.append(
+                    DataDirective(
+                        kind="fill",
+                        values=[repeat_expr, size_expr, value_expr],
+                        line_no=line_no,
+                    )
+                )
+                continue
+
+            if direc in (".comm", ".lcomm"):
+                cargs = split_top_level_commas(arg_str)
+                if len(cargs) < 2 or not cargs[0]:
+                    raise ParseError(f"Line {line_no}: `{direc}` expects `symbol, size[, align]`")
+                sym_name = cargs[0].strip()
+                size_expr = parse_expr(
+                    cargs[1], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                )
+                align_expr = None
+                if len(cargs) >= 3 and cargs[2]:
+                    align_expr = parse_expr(
+                        cargs[2], cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                    )
+                is_lcomm = direc == ".lcomm"
+                prior_meta = module.sym_meta.get(sym_name)
+                is_local = is_lcomm or (
+                    prior_meta is not None and prior_meta.binding == "local"
+                )
+                if is_local:
+                    module.get_or_create_section(".bss")
+                module.commons.append(
+                    CommonDef(
+                        name=sym_name,
+                        size_expr=size_expr,
+                        align_expr=align_expr,
+                        section=cur_sec.name,
+                        item_index=len(cur_sec.items),
+                        line_no=line_no,
+                        is_local=is_local,
+                        is_lcomm=is_lcomm,
+                    )
+                )
+                meta = module.ensure_sym_meta(sym_name)
+                meta.sym_type = "object"
+                meta.size_expr = size_expr
+                if is_local:
+                    if not meta.binding_explicit:
+                        meta.binding = "local"
+                else:
+                    if not meta.binding_explicit:
+                        meta.binding = "global"
                 continue
 
             raise ParseError(f"Line {line_no}: Unsupported assembler directive `{direc}` in `{s}`")
@@ -1013,7 +1222,9 @@ def parse_att_assembly(source: str) -> ModuleIR:
         indirect = False
         if op_str:
             for raw_op in split_top_level_commas(op_str):
-                op, is_ind = parse_operand(raw_op, cur_sec.name, len(cur_sec.items), resolve_num_label)
+                op, is_ind = parse_operand(
+                    raw_op, cur_sec.name, len(cur_sec.items), resolve_num_label, cur_order
+                )
                 operands.append(op)
                 if is_ind:
                     indirect = True
