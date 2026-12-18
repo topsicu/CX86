@@ -81,8 +81,13 @@ ZERO_OP_INSNS: Dict[str, bytes] = {
     "nop": b"\x90",
     "ret": b"\xC3",
     "retl": b"\xC3",
+    "retw": b"\x66\xC3",
+    "lret": b"\xCB",
+    "lretl": b"\xCB",
+    "lretw": b"\x66\xCB",
     "leave": b"\xC9",
     "leavel": b"\xC9",
+    "leavew": b"\x66\xC9",
     "hlt": b"\xF4",
     "clc": b"\xF8",
     "stc": b"\xF9",
@@ -117,6 +122,9 @@ ZERO_OP_INSNS: Dict[str, bytes] = {
     "into": b"\xCE",
     "iret": b"\xCF",
     "iretl": b"\xCF",
+    "iretw": b"\x66\xCF",
+    "xlat": b"\xD7",
+    "xlatb": b"\xD7",
     "cpuid": b"\x0F\xA2",
     "rdtsc": b"\x0F\x31",
     "ud2": b"\x0F\x0B",
@@ -266,6 +274,8 @@ FPU_MEM_OPS: Dict[str, Tuple[int, int]] = {
     "fldcw": (0xD9, 5),
     "fnstcw": (0xD9, 7),
     "fnstsw": (0xDD, 7),
+    "fstcw": (0xD9, 7),
+    "fstsw": (0xDD, 7),
 }
 
 # SSE / SSE2 Load-Store Pairs: mnemonic -> (mandatory_prefix_bytes, load_op2, store_op2)
@@ -349,6 +359,23 @@ SSE_BINARY_OPS.update({
     "pcmpeqd": (b"\x66", 0x76),
 })
 
+# Packed integer operations that have both MMX (no 66 prefix) and SSE2 XMM (66 prefix)
+# encodings.  The legacy MMX form has priority when an MMX destination is present.
+MMX_PACKED_OPS: Set[str] = {
+    "pand", "pandn", "por", "pxor",
+    "paddb", "paddw", "paddd", "paddq",
+    "psubb", "psubw", "psubd", "psubq",
+    "pcmpeqb", "pcmpeqw", "pcmpeqd",
+}
+
+# SSE/SSE2 packed/scalar compare predicates with imm8: mnemonic -> mandatory prefix
+SSE_CMP_IMM_OPS: Dict[str, bytes] = {
+    "cmpps": b"",
+    "cmppd": b"\x66",
+    "cmpss": b"\xF3",
+    "cmpsd": b"\xF2",
+}
+
 
 def split_base_and_size(mnemonic: str, operand_sizes: List[int]) -> Tuple[str, int]:
     """Split a general AT&T mnemonic (e.g., 'movl', 'addw', 'addb', 'mov')
@@ -358,7 +385,7 @@ def split_base_and_size(mnemonic: str, operand_sizes: List[int]) -> Tuple[str, i
     if m.endswith("b") and len(m) > 1:
         cand = m[:-1]
         if cand in ALU_OPS or cand in SHIFT_OPS or cand in UNARY_F6_F7 or cand in (
-            "mov", "inc", "dec", "test", "xchg", "xadd", "cmpxchg"
+            "mov", "inc", "dec", "test", "imul", "xchg", "xadd", "cmpxchg"
         ):
             return cand, 1
     if m.endswith("w") and len(m) > 1:
