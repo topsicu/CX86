@@ -24,6 +24,8 @@ SHT_REL = 9
 SHF_WRITE = 0x1
 SHF_ALLOC = 0x2
 SHF_EXECINSTR = 0x4
+SHF_MERGE = 0x10
+SHF_STRINGS = 0x20
 SHF_INFO_LINK = 0x40
 
 STB_LOCAL = 0
@@ -39,9 +41,24 @@ STV_DEFAULT = 0
 STV_HIDDEN = 2
 
 SHN_UNDEF = 0
+SHN_ABS = 0xFFF1
+SHN_COMMON = 0xFFF2
 
 R_386_32 = 1
 R_386_PC32 = 2
+R_386_16 = 20
+R_386_PC16 = 21
+R_386_8 = 22
+R_386_PC8 = 23
+
+RELOC_TYPE_NUM: Dict[str, int] = {
+    "R_386_32": R_386_32,
+    "R_386_PC32": R_386_PC32,
+    "R_386_16": R_386_16,
+    "R_386_PC16": R_386_PC16,
+    "R_386_8": R_386_8,
+    "R_386_PC8": R_386_PC8,
+}
 
 
 class _StringTable:
@@ -66,42 +83,73 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
     shstrtab = _StringTable()
     strtab = _StringTable()
 
-    # 1. Assign section indices:
-    #    0: NULL
-    #    1..K: program sections (.text, .data, .rodata, .bss, ...)
-    sec_shndx: Dict[str, int] = {}
-    prog_sec_names: List[str] = []
-    for sname in enc.section_order:
-        esec = enc.sections[sname]
-        # Always keep .text, .data, .bss if declared or non-empty
-        prog_sec_names.append(sname)
-        sec_shndx[sname] = len(prog_sec_names)
-        shstrtab.add(sname)
+    prog_sec_names: List[str] = list(enc.section_order)
 
-    # 2. Build Symbol Table (.symtab):
-    #    ELF rule: ALL STB_LOCAL symbols MUST precede STB_GLOBAL/STB_WEAK symbols,
-    #    and `sh_info` of `.symtab` = index of first non-local symbol!
-    #    Entry 0: STN_UNDEF
+    # Group relocations by target section (e.g. `.rel.text`, `.rel.data`).
+    relocs_by_sec: Dict[str, List[Relocation]] = {}
+    for rel in enc.relocations:
+        relocs_by_sec.setdefault(rel.section, []).append(rel)
+
+    # Section header order follows GNU as: each `.rel<section>` immediately follows
+    # its target section, then `.symtab`, `.strtab` and `.shstrtab`.
+    layout_order: List[Tuple[str, str]] = []
+    for sname in prog_sec_names:
+        layout_order.append(("prog", sname))
+        if relocs_by_sec.get(sname):
+            layout_order.append(("rel", sname))
+
+    sec_shndx: Dict[str, int] = {}
+    for idx, (kind, sname) in enumerate(layout_order, start=1):
+        if kind == "prog":
+            sec_shndx[sname] = idx
+
+    symtab_shndx = len(layout_order) + 1
+    strtab_shndx = symtab_shndx + 1
+    shstr_shndx = strtab_shndx + 1
+
+    # Build Symbol Table (.symtab):
+    # ELF rule: ALL STB_LOCAL symbols MUST precede STB_GLOBAL/STB_WEAK symbols,
+    # and `sh_info` of `.symtab` = index of first non-local symbol.
     sym_entries: List[bytes] = [b"\x00" * 16]
     sym_index_map: Dict[str, int] = {}
 
     # Add section symbols (STB_LOCAL, STT_SECTION)
     for sname in prog_sec_names:
         st_info = (STB_LOCAL << 4) | STT_SECTION
+        sym_index_map[sname] = len(sym_entries)
         sym_entries.append(struct.pack("<IIIBBH", 0, 0, 0, st_info, STV_DEFAULT, sec_shndx[sname]))
 
     local_syms: List[str] = []
     nonlocal_syms: List[str] = []
-    for sname in enc.symbols:
+    all_sym_names = list(enc.symbols.keys()) + [
+        name for name in enc.equ_symbols if name not in enc.symbols
+    ]
+    reloc_symbols = {rel.symbol for rel in enc.relocations if rel.symbol}
+    for sname in all_sym_names:
         b = enc.sym_bindings.get(sname, "local")
         if b == "local":
+            # GNU as discards unexported `.L*` locals from the symbol table.
+            if sname.startswith(".L") and sname not in reloc_symbols:
+                continue
             local_syms.append(sname)
         else:
             nonlocal_syms.append(sname)
 
     def _append_sym(sname: str) -> None:
-        sec_opt, off = enc.symbols[sname]
-        shndx = sec_shndx[sec_opt] if sec_opt is not None else SHN_UNDEF
+        size = enc.sym_sizes.get(sname, 0)
+        if sname in enc.equ_symbols:
+            off = enc.equ_symbols[sname]
+            shndx = SHN_ABS
+        else:
+            sec_opt, off = enc.symbols[sname]
+            if sname in enc.sym_common:
+                size, align = enc.sym_common[sname]
+                shndx = SHN_COMMON
+                off = align
+            elif sname in enc.sym_absolute:
+                shndx = SHN_ABS
+            else:
+                shndx = sec_shndx[sec_opt] if sec_opt is not None else SHN_UNDEF
         b_str = enc.sym_bindings.get(sname, "local")
         bind = {"local": STB_LOCAL, "global": STB_GLOBAL, "weak": STB_WEAK}[b_str]
         t_str = enc.sym_types.get(sname, "notype")
@@ -110,7 +158,7 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
         name_off = strtab.add(sname)
         st_info = (bind << 4) | stype
         sym_index_map[sname] = len(sym_entries)
-        sym_entries.append(struct.pack("<IIIBBH", name_off, off, 0, st_info, vis, shndx))
+        sym_entries.append(struct.pack("<IIIBBH", name_off, off, size, st_info, vis, shndx))
 
     for s in local_syms:
         _append_sym(s)
@@ -118,38 +166,36 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
     for s in nonlocal_syms:
         _append_sym(s)
 
-    # 3. Group relocations by target section (e.g., `.rel.text`, `.rel.data`)
-    relocs_by_sec: Dict[str, List[Relocation]] = {}
-    for rel in enc.relocations:
-        relocs_by_sec.setdefault(rel.section, []).append(rel)
-
-    rel_sections: List[Tuple[str, int, bytes]] = []
+    # Relocation section payloads (after symbol indices are assigned).
+    rel_payloads: Dict[str, bytes] = {}
     for sname in prog_sec_names:
         rlist = relocs_by_sec.get(sname)
         if not rlist:
             continue
-        rel_sec_name = f".rel{sname}"
-        shstrtab.add(rel_sec_name)
         rbuf = bytearray()
         for r in rlist:
             sidx = sym_index_map[r.symbol]
-            rtype = R_386_32 if r.rel_type == "R_386_32" else R_386_PC32
+            rtype = RELOC_TYPE_NUM.get(r.rel_type)
+            if rtype is None:
+                raise ValueError(f"Unsupported ELF32 relocation type: {r.rel_type}")
             r_info = (sidx << 8) | rtype
             rbuf.extend(struct.pack("<II", r.offset, r_info))
-        rel_sections.append((rel_sec_name, sec_shndx[sname], bytes(rbuf)))
+        rel_payloads[sname] = bytes(rbuf)
 
+    for sname in prog_sec_names:
+        shstrtab.add(sname)
     shstrtab.add(".symtab")
     shstrtab.add(".strtab")
     shstrtab.add(".shstrtab")
+    for sname in rel_payloads:
+        shstrtab.add(f".rel{sname}")
 
     symtab_bytes = b"".join(sym_entries)
     strtab_bytes = strtab.to_bytes()
     shstrtab_bytes = shstrtab.to_bytes()
 
-    # 4. Assemble file body + section headers
-    #    ELF32 Header is 52 bytes (0x34)
+    # Assemble file body + section headers.
     body = bytearray(b"\x00" * 52)
-    shdrs: List[bytes] = [b"\x00" * 40]  # Section 0: SHT_NULL
 
     def _align_body(align: int) -> int:
         if align > 1:
@@ -158,7 +204,7 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
                 body.extend(b"\x00" * (align - rem))
         return len(body)
 
-    # Program sections
+    prog_shdr: Dict[str, bytes] = {}
     for sname in prog_sec_names:
         esec = enc.sections[sname]
         sh_name = shstrtab.add(sname)
@@ -170,67 +216,68 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
             sh_flags |= SHF_WRITE
         if "x" in esec.flags:
             sh_flags |= SHF_EXECINSTR
+        if "M" in esec.flags:
+            sh_flags |= SHF_MERGE
+        if "S" in esec.flags:
+            sh_flags |= SHF_STRINGS
         off = _align_body(esec.align)
         if esec.nobits:
             sz = esec.bss_size
         else:
             sz = len(esec.data)
             body.extend(esec.data)
-        shdrs.append(
-            struct.pack(
-                "<IIIIIIIIII",
-                sh_name, sh_type, sh_flags, 0, off, sz, 0, 0, max(1, esec.align), 0
-            )
+        prog_shdr[sname] = struct.pack(
+            "<IIIIIIIIII",
+            sh_name, sh_type, sh_flags, 0, off, sz, 0, 0,
+            max(1, esec.align), esec.entsize,
         )
-
-    symtab_shndx = len(shdrs)
-    strtab_shndx = symtab_shndx + 1
 
     # .symtab
     sym_off = _align_body(4)
     body.extend(symtab_bytes)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            shstrtab.add(".symtab"), SHT_SYMTAB, 0, 0, sym_off, len(symtab_bytes),
-            strtab_shndx, first_global_sym_idx, 4, 16
-        )
+    symtab_shdr = struct.pack(
+        "<IIIIIIIIII",
+        shstrtab.add(".symtab"), SHT_SYMTAB, 0, 0, sym_off, len(symtab_bytes),
+        strtab_shndx, first_global_sym_idx, 4, 16,
     )
 
     # .strtab
     str_off = _align_body(1)
     body.extend(strtab_bytes)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            shstrtab.add(".strtab"), SHT_STRTAB, 0, 0, str_off, len(strtab_bytes),
-            0, 0, 1, 0
-        )
+    strtab_shdr = struct.pack(
+        "<IIIIIIIIII",
+        shstrtab.add(".strtab"), SHT_STRTAB, 0, 0, str_off, len(strtab_bytes),
+        0, 0, 1, 0,
     )
 
     # .rel.<sec>
-    for rel_name, target_shndx, rbytes in rel_sections:
+    rel_shdr: Dict[str, bytes] = {}
+    for sname in prog_sec_names:
+        rbytes = rel_payloads.get(sname)
+        if rbytes is None:
+            continue
+        rel_name = f".rel{sname}"
         r_off = _align_body(4)
         body.extend(rbytes)
-        shdrs.append(
-            struct.pack(
-                "<IIIIIIIIII",
-                shstrtab.add(rel_name), SHT_REL, SHF_INFO_LINK, 0, r_off, len(rbytes),
-                symtab_shndx, target_shndx, 4, 8
-            )
+        rel_shdr[sname] = struct.pack(
+            "<IIIIIIIIII",
+            shstrtab.add(rel_name), SHT_REL, SHF_INFO_LINK, 0, r_off, len(rbytes),
+            symtab_shndx, sec_shndx[sname], 4, 8,
         )
 
     # .shstrtab
-    shstr_shndx = len(shdrs)
     shstr_off = _align_body(1)
     body.extend(shstrtab_bytes)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            shstrtab.add(".shstrtab"), SHT_STRTAB, 0, 0, shstr_off, len(shstrtab_bytes),
-            0, 0, 1, 0
-        )
+    shstrtab_shdr = struct.pack(
+        "<IIIIIIIIII",
+        shstrtab.add(".shstrtab"), SHT_STRTAB, 0, 0, shstr_off, len(shstrtab_bytes),
+        0, 0, 1, 0,
     )
+
+    shdrs: List[bytes] = [b"\x00" * 40]
+    for kind, sname in layout_order:
+        shdrs.append(prog_shdr[sname] if kind == "prog" else rel_shdr[sname])
+    shdrs.extend((symtab_shdr, strtab_shdr, shstrtab_shdr))
 
     shoff = _align_body(4)
     for sh in shdrs:
@@ -258,7 +305,6 @@ def build_elf32_relocatable(enc: EncodedModule) -> bytes:
     )
     body[:52] = elf_hdr
     return bytes(body)
-
 
 def format_hex_listing(enc: EncodedModule) -> str:
     """Format an `objdump -d -r -s` style annotated machine code listing for verification."""

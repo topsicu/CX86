@@ -33,6 +33,7 @@ class IntLit(Expr):
 @dataclass(frozen=True)
 class SymRef(Expr):
     name: str
+    order: int = -1  # source-order position of this reference (for `.set`/`.equ`)
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,21 @@ class EquDef:
     section: str
     item_index: int
     line_no: int = 0
+    order: int = 0
+    is_equiv: bool = False
+
+
+@dataclass
+class CommonDef:
+    """`.comm` / `.lcomm` symbol allocation."""
+    name: str
+    size_expr: Expr
+    align_expr: Optional[Expr]
+    section: str
+    item_index: int
+    line_no: int = 0
+    is_local: bool = False
+    is_lcomm: bool = False
 
 
 @dataclass
@@ -158,6 +174,8 @@ class SymbolMeta:
     binding: str = "local"          # 'local', 'global', 'weak'
     visibility: str = "default"     # 'default', 'hidden'
     sym_type: str = "notype"        # 'notype', 'function', 'object'
+    size_expr: Optional[Expr] = None
+    binding_explicit: bool = False
 
 
 @dataclass
@@ -166,17 +184,31 @@ class SectionIR:
     flags: str = ""                 # 'ax', 'aw', 'a', 'aw_nobits', etc.
     nobits: bool = False            # True for .bss
     items: List[SectionItem] = field(default_factory=list)
+    entsize: int = 0
 
 
 @dataclass
 class ModuleIR:
     sections: List[SectionIR] = field(default_factory=list)
     equs: List[EquDef] = field(default_factory=list)
+    commons: List[CommonDef] = field(default_factory=list)
     sym_meta: Dict[str, SymbolMeta] = field(default_factory=dict)
 
-    def get_or_create_section(self, name: str, flags: Optional[str] = None, nobits: Optional[bool] = None) -> SectionIR:
+    def get_or_create_section(
+        self,
+        name: str,
+        flags: Optional[str] = None,
+        nobits: Optional[bool] = None,
+        entsize: int = 0,
+    ) -> SectionIR:
         for sec in self.sections:
             if sec.name == name:
+                if flags is not None:
+                    sec.flags = flags
+                if nobits is not None:
+                    sec.nobits = nobits
+                if entsize:
+                    sec.entsize = entsize
                 return sec
         if flags is None:
             if name == ".text":
@@ -186,10 +218,10 @@ class ModuleIR:
             elif name.startswith(".rodata"):
                 flags = "a"
             else:
-                flags = "a"
+                flags = ""
         if nobits is None:
             nobits = (name == ".bss")
-        sec = SectionIR(name=name, flags=flags, nobits=nobits)
+        sec = SectionIR(name=name, flags=flags, nobits=nobits, entsize=entsize)
         self.sections.append(sec)
         return sec
 

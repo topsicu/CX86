@@ -8,6 +8,7 @@ PROB_BITS = 12
 PROB_MAX = 1 << PROB_BITS      # 4096
 PROB_HALF = PROB_MAX >> 1      # 2048
 TOP_VALUE = 1 << 24
+MAX_VAR_UINT = (1 << 64) - 1
 
 RAW_MODE_MARKER = 0xFF
 RANGE_ESCAPE_MARKER = 0xFE
@@ -71,6 +72,8 @@ class ContextBank:
         self.table[key] = (ncnt << 12) | p0
 
     def get_weights(self, mkey: str, n_inputs: int) -> List[int]:
+        if n_inputs <= 0:
+            return []
         w = self.weights.get(mkey)
         if w is None or len(w) != n_inputs:
             # Initial smooth weights favoring Order-0 prior at cold start
@@ -215,6 +218,8 @@ class AdaptiveRangeReader:
     def __init__(self, data: bytes) -> None:
         if data and data[0] == RANGE_ESCAPE_MARKER:
             data = data[1:]
+            if not data:
+                raise ValueError("Escaped adaptive CX86 bitstream is empty")
         self.ctx = ContextBank()
         self.data = data
         self.pos = 0
@@ -343,7 +348,8 @@ class RawBitWriter:
 
 class RawBitReader:
     def __init__(self, data: bytes) -> None:
-        assert data and data[0] == RAW_MODE_MARKER
+        if not data or data[0] != RAW_MODE_MARKER:
+            raise ValueError("Invalid raw CX86 bitstream marker")
         self.data = data[1:]
         self.byte_pos = 0
         self.bit_pos = 8
@@ -443,7 +449,8 @@ class StreamEncoder:
             self.backend.put_bit(f"{ctx}:tail", v & 1)
 
     def var_uint(self, ctx: str, val: int) -> None:
-        assert val >= 0
+        if val < 0 or val > MAX_VAR_UINT:
+            raise ValueError(f"var_uint value out of range: {val}")
         if val == 0:
             self.bit(f"{ctx}:z", 1, 950)
             return
