@@ -16,12 +16,20 @@ from cli import verify_equivalent_x86
 class TestDynamicUnseenPrograms(unittest.TestCase):
     def _assert_full_roundtrip(self, source: str) -> bytes:
         orig_x86 = assemble_att_to_x86(source)
-        blob = encode_att_to_cx86(source)
-        decoded_asm = decode_cx86_to_att(blob)
-        recon_x86 = assemble_att_to_x86(decoded_asm)
-        ok, msg = verify_equivalent_x86(orig_x86, recon_x86)
-        self.assertTrue(ok, f"Round-trip mismatch: {msg}\nDecoded ASM:\n{decoded_asm}")
-        return blob
+        default_blob = b""
+        for raw_bits in (False, True):
+            blob = encode_att_to_cx86(source, raw_bits=raw_bits)
+            if not raw_bits:
+                default_blob = blob
+            decoded_asm = decode_cx86_to_att(blob)
+            recon_x86 = assemble_att_to_x86(decoded_asm)
+            ok, msg = verify_equivalent_x86(orig_x86, recon_x86)
+            mode = "raw-bits" if raw_bits else "adaptive"
+            self.assertTrue(
+                ok,
+                f"Round-trip mismatch ({mode}): {msg}\nDecoded ASM:\n{decoded_asm}",
+            )
+        return default_blob
 
     def test_unseen_16bit_cmov_bitops_and_numeric_labels(self) -> None:
         src = """
@@ -166,5 +174,49 @@ class TestDynamicUnseenPrograms(unittest.TestCase):
         self._assert_full_roundtrip(src)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_unseen_far_mmx_sse_nan_metadata_and_local_commons(self) -> None:
+        src = """
+        .section .my_data, "aw", @progbits, 8
+        values:
+            .float nan, -nan, 1.5
+            .double nan, -nan, -0.0
+            .byte tail+1
+            .word tail+2
+            .long tail+3
+        .local local_buf
+        .comm local_buf, 16, 8
+        .text
+        .globl unseen_lowlevel
+        unseen_lowlevel:
+            ljmp $0x12, $0x34
+            lcall $0x12, $0x34
+            lret
+            movq %mm0, %mm1
+            pand %mm0, %mm1
+            pxor %mm2, %mm3
+            paddd %mm0, %mm1
+            cmpps $1, %xmm0, %xmm1
+            cmppd $2, %xmm2, %xmm3
+            cmpss $3, %xmm4, %xmm5
+            cmpsd $4, %xmm6, %xmm7
+            fstsw %ax
+            fstcw (%eax)
+            faddp %st(2)
+            ret
+        tail:
+            .byte 0
+        """
+        orig = assemble_att_to_x86(src)
+        self.assertEqual(orig.sections[".my_data"].flags, "aw")
+        self.assertEqual(orig.sections[".my_data"].entsize, 8)
+        self.assertEqual(orig.sections[".bss"].bss_size, 16)
+        self.assertEqual(orig.sections[".bss"].align, 8)
+        self.assertEqual(
+            [(r.offset, r.symbol, r.rel_type, r.addend) for r in orig.relocations],
+            [
+                (36, "tail", "R_386_8", 1),
+                (37, "tail", "R_386_16", 2),
+                (39, "tail", "R_386_32", 3),
+            ],
+        )
+        self._assert_full_roundtrip(src)
