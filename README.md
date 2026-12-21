@@ -35,7 +35,9 @@ Transformă codul Assembly AT&T în cod mașină IA-32 standard și fișiere obi
 
 ## Benchmark
 
-Măsurat pe toate cele **90 de programe** din [`assembly_to_machine_code/`](assembly_to_machine_code) (`2.310` instrucțiuni IA-32, incluzând toate string-urile, vectorii, simbolurile și relocările). Fiecare fișier trece verificarea **round-trip exact** (`orig.asm → .cx86 → decoded.asm → x86`).
+### Corpus principal — [`assembly_to_machine_code/`](assembly_to_machine_code) (90 programe, 2.310 instrucțiuni)
+
+Fiecare fișier trece verificarea **round-trip exact** (`orig.asm → .cx86 → decoded.asm → x86`), incluzând toate string-urile, vectorii, simbolurile și relocările.
 
 | Metrică | `.asm` *(original)* | `LZMA2` *(pe x86)* | `Deflate-9` *(pe x86)* | `CX86 v2` | **`CX86 v3`** |
 |---|---:|---:|---:|---:|---:|
@@ -48,24 +50,42 @@ Măsurat pe toate cele **90 de programe** din [`assembly_to_machine_code/`](asse
 > **Referințe x86 standard:** `ELF32 (.o)` = `77.676 B` (**18,1×** mai mare decât `CX86 v3`) · secțiuni x86 raw = `9.429 B` (**2,2×** mai mare).  
 > **Record individual:** [`6.asm`](assembly_to_machine_code/6.asm) — `608 B` ELF32 / `156 B` `.asm` → **`8 B`** CX86. Pe fișiere individuale, `CX86` bate `LZMA2` și `Deflate-9` pe **90 / 90** programe.
 
+### Corpus extins — [`extra_tests/`](extra_tests) (100 programe noi, 1.543 instrucțiuni)
+
+100 de programe x86-32 complet diferite de corpusul inițial (algoritmi matematici, hash-uri, manipulare de biți, sortări, string-uri, SSE/x87, jump tables, `rep movsb`/`stosl`, syscall-uri Linux). **100 / 100** trec verificarea round-trip exactă.
+
+| Metrică | `.asm` *(original)* | `LZMA2` *(pe x86)* | `Deflate-9` *(pe x86)* | `CX86 v2` | **`CX86 v3`** |
+|---|---:|---:|---:|---:|---:|
+| **Total (100 fișiere)** | `38.157 B` | `6.626 B` | `6.028 B` | `3.685 B` | **`3.651 B`** |
+| **Medie / fișier** | `381,6 B` | `66,3 B` | `60,3 B` | `36,9 B` | **`36,5 B`** |
+| **Compactare vs `.asm`** | `1,0×` | `5,8×` | `6,3×` | `10,4×` | **`10,5×`** |
+| **Biți / instrucțiune x86** | `197,8` | `34,4` | `31,3` | `19,11` | **`18,93`** |
+| **`CX86 v3` față de format** | `10,5× mai mic` | `1,8× mai mic` | `1,7× mai mic` | `-34 B` | **`—`** |
+
+> **Referințe x86 standard:** `ELF32 (.o)` = `70.652 B` (**19,4×** mai mare decât `CX86 v3`) · secțiuni x86 raw = `7.092 B` (**1,9×** mai mare).  
+> **Record individual:** [`009_add64.asm`](extra_tests/009_add64.asm) — `756 B` ELF32 / `330 B` `.asm` → **`16 B`** CX86. Pe fișiere individuale, `CX86 v3` bate `LZMA2` pe **100 / 100** și `Deflate-9` pe **97 / 100** programe.
+
 ---
 
 ## Utilizare
 
+În CMD folosești direct `cx86 ...` (în PowerShell: `.\cx86 ...`, iar pe Linux/macOS: `python cli.py ...`):
+
 ```bash
-# 1. Assembly AT&T -> ELF32 (.o), listing hex și binar raw .text
-python cli.py x86-encode assembly_to_machine_code/86.asm -o 86.o --hex - --raw-text 86.bin
+# Compactare .asm -> .cx86 (scrie automat lângă sursă; alias: cx86-encode)
+cx86 pack assembly_to_machine_code/86.asm
 
-# 2. Compactare .asm -> .cx86
-python cli.py cx86-encode assembly_to_machine_code/86.asm -o 86.cx86
+# Decodare .cx86 -> .asm și/sau ELF32 .o (alias: cx86-decode, -e/--elf)
+cx86 unpack assembly_to_machine_code/86.cx86 -o 86_decoded.asm -e 86.o
 
-# 3. Inspecție instrucțiuni CX86
-python cli.py cx86-inspect 86.cx86
+# Inspecție instrucțiuni CX86 (alias: cx86-inspect)
+cx86 show assembly_to_machine_code/86.cx86
 
-# 4. Decodare .cx86 -> .asm și/sau direct ELF32 (.o)
-python cli.py cx86-decode 86.cx86 -o 86_decoded.asm --to-elf 86_decoded.o
+# Asamblor standard x86-32 -> ELF32 .o / hex (alias: x86-encode)
+cx86 asm assembly_to_machine_code/86.asm -o 86.o --hex -
 
-# 5. Benchmark complet & teste
-python cli.py benchmark assembly_to_machine_code
+# Benchmark & teste (alias: benchmark)
+cx86 bench
+cx86 bench extra_tests
 python -m unittest discover -s tests -v
 ```
