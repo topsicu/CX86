@@ -31,7 +31,7 @@ def _canonical_reloc_key(enc: EncodedModule) -> List[Tuple[str, int, str, str]]:
 
 
 def verify_equivalent_x86(orig: EncodedModule, recon: EncodedModule) -> Tuple[bool, str]:
-    """Verify byte-for-byte section equivalence, global symbol interface, and relocation equivalence."""
+    """Verify section metadata/bytes, global symbol interface, and relocation equivalence."""
     for sname in set(orig.sections.keys()) | set(recon.sections.keys()):
         s1 = orig.sections.get(sname)
         s2 = recon.sections.get(sname)
@@ -45,6 +45,12 @@ def verify_equivalent_x86(orig: EncodedModule, recon: EncodedModule) -> Tuple[bo
             continue
         if s1.nobits != s2.nobits:
             return False, f"Section {sname} nobits mismatch"
+        if s1.flags != s2.flags:
+            return False, f"Section {sname} flags mismatch: {s1.flags} vs {s2.flags}"
+        if s1.entsize != s2.entsize:
+            return False, f"Section {sname} entsize mismatch: {s1.entsize} vs {s2.entsize}"
+        if s1.align != s2.align:
+            return False, f"Section {sname} alignment mismatch: {s1.align} vs {s2.align}"
         if s1.nobits:
             if s1.bss_size != s2.bss_size:
                 return False, f"Section {sname} bss_size mismatch: {s1.bss_size} vs {s2.bss_size}"
@@ -222,15 +228,15 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     print(f"  AT&T Source (.asm)            : {tot_asm:7d} bytes")
     print(f"  Standard ELF32 (.o)           : {tot_elf:7d} bytes")
     print(f"  Standard x86 (.text+.ro/.data): {tot_x86_sec:7d} bytes (.text only: {tot_x86_text} bytes)")
-    print(f"  CX86 Raw Bit-Packed (--raw)   : {tot_cx86_raw:7d} bytes ({100.0 * tot_cx86_raw / tot_x86_sec:.1f}% of x86 sections)")
+    print(f"  CX86 Raw Bit-Packed (--raw)   : {tot_cx86_raw:7d} bytes ({100.0 * tot_cx86_raw / max(1, tot_x86_sec):.1f}% of x86 sections)")
     print(
         f"  CX86 Final Compact Binary     : {tot_cx86:7d} bytes "
-        f"({100.0 * tot_cx86 / tot_x86_sec:.1f}% of x86 sections | "
-        f"{100.0 * tot_cx86 / tot_x86_text:.1f}% of x86 .text | "
-        f"{100.0 * tot_cx86 / tot_elf:.1f}% of ELF32 .o | "
-        f"{100.0 * tot_cx86 / tot_asm:.1f}% of .asm)"
+        f"({100.0 * tot_cx86 / max(1, tot_x86_sec):.1f}% of x86 sections | "
+        f"{100.0 * tot_cx86 / max(1, tot_x86_text):.1f}% of x86 .text | "
+        f"{100.0 * tot_cx86 / max(1, tot_elf):.1f}% of ELF32 .o | "
+        f"{100.0 * tot_cx86 / max(1, tot_asm):.1f}% of .asm)"
     )
-    print(f"  Average bits per IA-32 insn   : {tot_cx86 * 8 / tot_insns:.2f} bits (including all .rodata/.data/.bss & symbols!)")
+    print(f"  Average bits per IA-32 insn   : {tot_cx86 * 8 / max(1, tot_insns):.2f} bits (including all .rodata/.data/.bss & symbols!)")
     return 0
 
 

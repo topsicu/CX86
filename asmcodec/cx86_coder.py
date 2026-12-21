@@ -83,7 +83,7 @@ from .cx86_isa import (
     STD_ABI_SYM_TO_IDX,
 )
 from .parser import REGISTERS, eval_expr, parse_att_assembly
-from .x86_encoder import X86Encoder
+from .x86_encoder import X86Encoder, _default_common_align, _pack_float_literal
 from .x86_isa import ALU_OPS, COND_CODES
 
 UNARY32_LIST = ["negl", "notl", "mull", "divl", "idivl", "imull", "cltd", "leave"]
@@ -234,9 +234,13 @@ _READS_CF = {"adcl", "sbbl", "rcll", "rcrl", "jc", "jnc", "jb", "jnae", "jae", "
 
 def canonicalize_module_semantic(mod: ModuleIR, equ_map: Dict[str, EquDef], sym_pos: Dict[str, Tuple[str, int]], item_off: Dict[Tuple[str, int], int]) -> ModuleIR:
     """Apply safe, behavior-preserving x86-32 peephole canonicalizations."""
-    new_mod = ModuleIR(sections=[], equs=list(mod.equs), sym_meta=dict(mod.sym_meta))
+    new_mod = ModuleIR(
+        sections=[], equs=list(mod.equs), commons=list(mod.commons), sym_meta=dict(mod.sym_meta)
+    )
     for sec in mod.sections:
-        new_sec = SectionIR(name=sec.name, flags=sec.flags, nobits=sec.nobits, items=[])
+        new_sec = SectionIR(
+            name=sec.name, flags=sec.flags, nobits=sec.nobits, items=[], entsize=sec.entsize
+        )
         if not ("x" in sec.flags and not sec.nobits):
             new_sec.items = list(sec.items)
             new_mod.sections.append(new_sec)
@@ -516,6 +520,58 @@ class CX86Coder:
             self.module = canonicalize_module_semantic(module, self.equ_map, self.sym_positions, self.item_offsets)
         else:
             self.module = module
+        self.module = self._materialize_local_commons(self.module)
+
+    def _materialize_local_commons(self, mod: ModuleIR) -> ModuleIR:
+        """Turn local `.comm`/`.lcomm` allocations into explicit `.bss` items.
+
+        GNU as places local commons at the end of `.bss` in source order; encoding
+        them as ordinary alignment/space items lets the compact stream preserve
+        `.bss` size, alignment, and local label addresses without extra format bits.
+        """
+        local = [c for c in mod.commons if c.is_local]
+        if not local:
+            return mod
+        new_sections: List[SectionIR] = []
+        added = False
+        for sec in mod.sections:
+            if sec.name != ".bss":
+                new_sections.append(sec)
+                continue
+            items = list(sec.items)
+            for common in local:
+                size = self._eval(common.size_expr).const
+                if size < 0:
+                    raise ValueError(f"Line {common.line_no}: Negative local common size {size}")
+                if common.align_expr is not None:
+                    align = self._eval(common.align_expr).const
+                elif common.is_lcomm:
+                    align = _default_common_align(size, 8)
+                else:
+                    align = 1
+                if align < 0:
+                    raise ValueError(f"Line {common.line_no}: Negative common alignment {align}")
+                if align and (align & (align - 1)):
+                    align = 1 << (align - 1).bit_length()
+                if align > 1:
+                    items.append(DataDirective(kind="balign", values=[IntLit(align), None], line_no=common.line_no))
+                items.append(LabelDef(common.name, line_no=common.line_no))
+                items.append(DataDirective(kind="space", values=[IntLit(size), 0], line_no=common.line_no))
+            new_sections.append(
+                SectionIR(
+                    name=sec.name, flags=sec.flags, nobits=sec.nobits,
+                    items=items, entsize=sec.entsize,
+                )
+            )
+            added = True
+        if not added:
+            return mod
+        return ModuleIR(
+            sections=new_sections,
+            equs=mod.equs,
+            commons=[c for c in mod.commons if not c.is_local],
+            sym_meta=mod.sym_meta,
+        )
 
     def _eval(self, expr: Optional[Expr]) -> RelocValue:
         if expr is None:
@@ -567,16 +623,18 @@ class CX86Coder:
         return refs
 
     def _is_standard_sections_layout(self) -> bool:
-        allowed = {".rodata", ".data", ".bss", ".text"}
+        expected = {
+            ".text": ("ax", False),
+            ".data": ("aw", False),
+            ".rodata": ("a", False),
+            ".bss": ("aw", True),
+        }
         seen = set()
         for sec in self.module.sections:
-            if sec.name not in allowed or sec.name in seen:
+            if sec.name not in expected or sec.name in seen:
                 return False
-            if sec.name == ".text" and (sec.nobits or "x" not in sec.flags):
-                return False
-            if sec.name == ".bss" and not sec.nobits:
-                return False
-            if sec.name in (".data", ".rodata") and sec.nobits:
+            flags, nobits = expected[sec.name]
+            if sec.flags != flags or sec.nobits != nobits or sec.entsize != 0:
                 return False
             seen.add(sec.name)
         return ".text" in seen
@@ -1986,17 +2044,31 @@ class CX86Coder:
             enc.uint_bits("dk", DATA_FLOAT, 3)
             nvals = len(item.values)
             enc.var_uint("d:fcnt", nvals - 1)
-            u32s = [struct.unpack("<I", struct.pack("<f", float(str(fs))))[0] for fs in item.values]
+            u32s = [struct.unpack("<I", _pack_float_literal("<f", str(fs)))[0] for fs in item.values]
             if self.cfg.use_array_delta and nvals >= 3:
                 fvals = [struct.unpack("<f", struct.pack("<I", u))[0] for u in u32s]
                 step = fvals[1] - fvals[0]
-                rebuilt = [struct.unpack("<I", struct.pack("<f", fvals[0] + j * step))[0] for j in range(nvals)]
-                if rebuilt == u32s and (u32s[0] & 0xFFFFF) == 0 and (struct.unpack("<I", struct.pack("<f", step))[0] & 0xFFFFF) == 0:
-                    enc.bit("d:fap", 1, 1400)
-                    enc.uint_bits("d:f_hi12", (u32s[0] >> 20) & 0xFFF, 12)
+                try:
                     step_u32 = struct.unpack("<I", struct.pack("<f", step))[0]
-                    enc.uint_bits("d:f_hi12", (step_u32 >> 20) & 0xFFF, 12)
-                    return
+                except OverflowError:
+                    step_u32 = None
+                if step_u32 is not None and (u32s[0] & 0xFFFFF) == 0 and (step_u32 & 0xFFFFF) == 0:
+                    start_u32 = (u32s[0] >> 20 & 0xFFF) << 20
+                    stored_step_u32 = (step_u32 >> 20 & 0xFFF) << 20
+                    f0_stored = struct.unpack("<f", struct.pack("<I", start_u32))[0]
+                    fs_stored = struct.unpack("<f", struct.pack("<I", stored_step_u32))[0]
+                    try:
+                        rebuilt = [
+                            struct.unpack("<I", struct.pack("<f", f0_stored + j * fs_stored))[0]
+                            for j in range(nvals)
+                        ]
+                    except OverflowError:
+                        rebuilt = []
+                    if rebuilt == u32s:
+                        enc.bit("d:fap", 1, 1400)
+                        enc.uint_bits("d:f_hi12", (start_u32 >> 20) & 0xFFF, 12)
+                        enc.uint_bits("d:f_hi12", (stored_step_u32 >> 20) & 0xFFF, 12)
+                        return
                 enc.bit("d:fap", 0, 1400)
             for u32 in u32s:
                 if (u32 & 0xFFFFF) == 0:
@@ -2011,7 +2083,7 @@ class CX86Coder:
             enc.uint_bits("dk", DATA_DOUBLE, 3)
             enc.var_uint("d:dcnt", len(item.values) - 1)
             for ds in item.values:
-                u64 = struct.unpack("<Q", struct.pack("<d", float(str(ds))))[0]
+                u64 = struct.unpack("<Q", _pack_float_literal("<d", str(ds)))[0]
                 if (u64 & 0xFFFFFFFFFFFF) == 0:
                     enc.bit("d:d_short", 1, 1024)
                     enc.uint_bits("d:d_hi16", (u64 >> 48) & 0xFFFF, 16)
@@ -2032,7 +2104,7 @@ class CX86Coder:
                 if k == "quad":
                     enc.var_uint("d:qval", rv.const & 0xFFFFFFFFFFFFFFFF)
                 else:
-                    enc.var_sint("d:sval", rv.const)
+                    self._put_imm_rv(enc, rv, plan, role="data")
             return
 
         if k in ("balign", "p2align"):
@@ -2097,6 +2169,9 @@ class CX86Coder:
                 put_string_bytes(enc, sec.name.encode("utf-8"), str_hist, use_lang_model=self.cfg.use_lang_model)
                 put_string_bytes(enc, sec.flags.encode("utf-8"), str_hist, use_lang_model=self.cfg.use_lang_model)
                 enc.bit("sh:nb", 1 if sec.nobits else 0)
+                enc.bit("sh:entnz", 1 if sec.entsize else 0, 1900)
+                if sec.entsize:
+                    enc.var_uint("sh:ent", sec.entsize)
 
         code_start = 1 if default_main else 0
         enc.var_uint("st:ncode", len(plan.code_syms) - code_start)

@@ -231,25 +231,44 @@ def _make_sym_offset_expr(sym: Optional[str], const: int) -> Optional[Expr]:
     return BinOp("-", SymRef(sym), IntLit(-const))
 
 
-def _format_float32(u32: int) -> str:
+def _float_text_matches_bits(text: str, fmt: str, bits: int) -> bool:
+    try:
+        parsed = float(text)
+        if fmt == "<f":
+            return struct.unpack("<I", struct.pack("<f", parsed))[0] == bits
+        return struct.unpack("<Q", struct.pack("<d", parsed))[0] == bits
+    except (ValueError, OverflowError):
+        return False
+
+
+def _format_float32(u32: int) -> Optional[str]:
     fval = struct.unpack("<f", struct.pack("<I", u32))[0]
-    if math.isnan(fval) or math.isinf(fval):
-        return str(fval)
+    if math.isnan(fval):
+        if (u32 & 0x7FFFFFFF) == 0x7FFFFFFF:
+            return "-nan" if (u32 >> 31) else "nan"
+        return None
+    if math.isinf(fval):
+        return "-inf" if (u32 >> 31) else "inf"
     for prec in (6, 7, 8, 9):
         s = f"{fval:.{prec}g}"
         if "." not in s and "e" not in s and "E" not in s:
             s += ".0"
-        if struct.unpack("<I", struct.pack("<f", float(s)))[0] == u32:
+        if _float_text_matches_bits(s, "<f", u32):
             return s
-    return repr(fval)
+    s = repr(fval)
+    return s if _float_text_matches_bits(s, "<f", u32) else None
 
 
-def _format_float64(u64: int) -> str:
+def _format_float64(u64: int) -> Optional[str]:
     dval = struct.unpack("<d", struct.pack("<Q", u64))[0]
+    if math.isnan(dval):
+        if (u64 & 0x7FFFFFFFFFFFFFFF) == 0x7FFFFFFFFFFFFFFF:
+            return "-nan" if (u64 >> 63) else "nan"
+        return None
     s = repr(dval)
-    if "." not in s and "e" not in s and "E" not in s and not math.isnan(dval) and not math.isinf(dval):
+    if "." not in s and "e" not in s and "E" not in s and not math.isinf(dval):
         s += ".0"
-    return s
+    return s if _float_text_matches_bits(s, "<d", u64) else None
 
 
 class CX86Decoder:
@@ -284,13 +303,9 @@ class CX86Decoder:
     def _get_sym_meta_and_name(self, is_code: bool, mod: ModuleIR, default_prefix: str, idx: int, used_names: set) -> str:
         tag = "csym" if is_code else "dsym"
         if self.dec.bit(f"{tag}:named", 1880) == 0:
-            cand = f".{default_prefix}{idx}"
-            while cand in used_names:
-                idx += 1
-                cand = f".{default_prefix}{idx}"
-            used_names.add(cand)
-            mod.ensure_sym_meta(cand)
-            return cand
+            # Defer assigning the canonical `.L0`/`.D0` name until every explicit
+            # symbol name has been read, so later named symbols cannot collide.
+            return f"\x00{default_prefix}:{idx}"
 
         if self.dec.bit("sym:b_glob", 550) == 1:
             binding = "global"
@@ -303,6 +318,21 @@ class CX86Decoder:
         meta.binding = binding
         meta.visibility = vis
         return name
+
+    def _resolve_unnamed_symbols(self, mod: ModuleIR, used_names: set) -> None:
+        for syms, prefix in ((self.code_syms, "L"), (self.data_syms, "D")):
+            for i, placeholder in enumerate(syms):
+                if not placeholder.startswith("\x00"):
+                    continue
+                _, idx_s = placeholder[1:].split(":", 1)
+                idx = int(idx_s)
+                cand = f".{prefix}{idx}"
+                while cand in used_names:
+                    idx += 1
+                    cand = f".{prefix}{idx}"
+                used_names.add(cand)
+                mod.ensure_sym_meta(cand)
+                syms[i] = cand
 
     def _get_r32(self) -> RegOp:
         if self.dec.bit("r32:m0", 1150) == 1:
@@ -516,20 +546,30 @@ class CX86Decoder:
                     us = self.dec.uint_bits("d:f_hi12", 12) << 20
                     f0 = struct.unpack("<f", struct.pack("<I", u0))[0]
                     fs = struct.unpack("<f", struct.pack("<I", us))[0]
-                    u32s = [struct.unpack("<I", struct.pack("<f", f0 + j * fs))[0] for j in range(cnt)]
-                    return DataDirective(kind="float", values=[_format_float32(u) for u in u32s])
-            fstrs: List[str] = []
+                    try:
+                        u32s = [struct.unpack("<I", struct.pack("<f", f0 + j * fs))[0] for j in range(cnt)]
+                    except OverflowError:
+                        u32s = []
+                    if u32s:
+                        fstrs = [_format_float32(u) for u in u32s]
+                        if all(v is not None for v in fstrs):
+                            return DataDirective(kind="float", values=fstrs)  # type: ignore[arg-type]
+                        return DataDirective(kind="long", values=[IntLit(u) for u in u32s])
+            u32s = []
             for _ in range(cnt):
                 if self.dec.bit("d:f_short", 650) == 1:
                     u32 = self.dec.uint_bits("d:f_hi12", 12) << 20
                 else:
                     u32 = self.dec.uint_bits("d:f_u32", 32)
-                fstrs.append(_format_float32(u32))
-            return DataDirective(kind="float", values=fstrs)
+                u32s.append(u32)
+            fstrs = [_format_float32(u) for u in u32s]
+            if all(v is not None for v in fstrs):
+                return DataDirective(kind="float", values=fstrs)  # type: ignore[arg-type]
+            return DataDirective(kind="long", values=[IntLit(u) for u in u32s])
 
         if dk == DATA_DOUBLE:
             cnt = self.dec.var_uint("d:dcnt") + 1
-            dstrs: List[str] = []
+            u64s: List[int] = []
             for _ in range(cnt):
                 if self.dec.bit("d:d_short", 1024) == 1:
                     u64 = self.dec.uint_bits("d:d_hi16", 16) << 48
@@ -537,8 +577,11 @@ class CX86Decoder:
                     lo = self.dec.uint_bits("d:d_lo", 32)
                     hi = self.dec.uint_bits("d:d_hi", 32)
                     u64 = (hi << 32) | lo
-                dstrs.append(_format_float64(u64))
-            return DataDirective(kind="double", values=dstrs)
+                u64s.append(u64)
+            dstrs = [_format_float64(u) for u in u64s]
+            if all(v is not None for v in dstrs):
+                return DataDirective(kind="double", values=dstrs)  # type: ignore[arg-type]
+            return DataDirective(kind="quad", values=[IntLit(u) for u in u64s])
 
         if dk == DATA_SMALL:
             kind = ("byte", "word", "quad")[self.dec.index("d:sm_k", 3)]
@@ -548,7 +591,7 @@ class CX86Decoder:
                 if kind == "quad":
                     exprs.append(IntLit(self.dec.var_uint("d:qval")))
                 else:
-                    exprs.append(IntLit(self.dec.var_sint("d:sval")))
+                    exprs.append(self._get_imm_expr(role="data", use_mru=False))
             return DataDirective(kind=kind, values=exprs)
 
         if dk == DATA_ALIGN:
@@ -935,7 +978,8 @@ class CX86Decoder:
                 snm = get_string_bytes(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model).decode("utf-8")
                 sfl = get_string_bytes(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model).decode("utf-8")
                 snb = self.dec.bit("sh:nb") == 1
-                mod.get_or_create_section(snm, flags=sfl, nobits=snb)
+                sent = self.dec.var_uint("sh:ent") if self.dec.bit("sh:entnz", 1900) == 1 else 0
+                mod.get_or_create_section(snm, flags=sfl, nobits=snb, entsize=sent)
 
         if self.default_main:
             self.code_syms.append("main")
@@ -982,6 +1026,7 @@ class CX86Decoder:
                         emeta.visibility = "hidden"
                 self.ext_syms.append(ename)
 
+        self._resolve_unnamed_symbols(mod, used_names)
         self.all_syms = self.code_syms + self.data_syms + self.ext_syms
 
         code_cursor = 0
@@ -1114,12 +1159,20 @@ def format_module_att(mod: ModuleIR) -> str:
     weak_syms = [s for s, m in mod.sym_meta.items() if m.binding == "weak"]
     hidden_syms = [s for s, m in mod.sym_meta.items() if m.visibility == "hidden"]
 
+    standard_sections = {
+        ".text": ("ax", False),
+        ".data": ("aw", False),
+        ".bss": ("aw", True),
+        ".rodata": ("a", False),
+    }
     emitted_meta = False
     for sec in mod.sections:
-        if sec.name in (".text", ".data", ".bss"):
-            lines.append(sec.name)
-        elif sec.name == ".rodata" and sec.flags == "a" and not sec.nobits:
-            lines.append(".section .rodata")
+        std_attrs = standard_sections.get(sec.name)
+        if std_attrs is not None and sec.flags == std_attrs[0] and sec.nobits == std_attrs[1] and sec.entsize == 0:
+            lines.append(".section .rodata" if sec.name == ".rodata" else sec.name)
+        elif sec.entsize:
+            sec_type = "@nobits" if sec.nobits else "@progbits"
+            lines.append(f'.section {sec.name}, "{sec.flags}", {sec_type}, {sec.entsize}')
         else:
             nb_part = ", @nobits" if sec.nobits else ""
             lines.append(f'.section {sec.name}, "{sec.flags}"{nb_part}')
