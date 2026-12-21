@@ -39,13 +39,10 @@ class ContextBank:
 
     def __init__(self) -> None:
         self.table: Dict[str, int] = {}
-        # Online-SGD logistic mixer weights: `mixer_key -> List[int]` (fixed-point scale 256)
-        self.weights: Dict[str, List[int]] = {}
 
     def clone(self) -> "ContextBank":
         c = ContextBank()
         c.table = dict(self.table)
-        c.weights = {k: list(v) for k, v in self.weights.items()}
         return c
 
     def get_p0_cnt(self, key: str, init_p0: int) -> Tuple[int, int]:
@@ -71,19 +68,9 @@ class ContextBank:
         ncnt = cnt + 1 if cnt < 255 else 255
         self.table[key] = (ncnt << 12) | p0
 
-    def get_weights(self, mkey: str, n_inputs: int) -> List[int]:
-        if n_inputs <= 0:
-            return []
-        w = self.weights.get(mkey)
-        if w is None or len(w) != n_inputs:
-            # Initial smooth weights favoring Order-0 prior at cold start
-            w = [256] + [128] * (n_inputs - 1)
-            self.weights[mkey] = w
-        return w
-
 
 class AdaptiveRangeWriter:
-    """Bit-exact adaptive binary range encoder with PAQ8 Online-SGD log-odds mixing."""
+    """Bit-exact adaptive binary range encoder with PAQ8-style log-odds context mixing."""
 
     def __init__(self) -> None:
         self.ctx = ContextBank()
@@ -162,37 +149,6 @@ class AdaptiveRangeWriter:
         for ck in ctx_keys:
             self.ctx.update(ck, init_p0, bit)
 
-    def put_bit_sgd(self, mixer_key: str, ctx_keys: Sequence[str], bit: int, init_prob11: int = 1024) -> None:
-        """True PAQ8 Online-SGD Logistic Context Mixer over arbitrary context vector."""
-        init_p0 = max(1, min(PROB_MAX - 1, init_prob11 << 1))
-        n = len(ctx_keys)
-        weights = self.ctx.get_weights(mixer_key, n)
-        xs: List[int] = []
-        active: List[bool] = []
-        acc = 0
-        w_sum = 0
-        for k, ck in enumerate(ctx_keys):
-            p_k, cnt_k = self.ctx.get_p0_cnt(ck, init_p0)
-            x_k = STRETCH[p_k]
-            xs.append(x_k)
-            is_act = (k == 0) or (cnt_k > 0)
-            active.append(is_act)
-            if is_act:
-                wk = max(16, weights[k])
-                acc += wk * x_k
-                w_sum += wk
-        p0 = _squash(acc // w_sum) if w_sum > 0 else init_p0
-        self._encode_with_p0(p0, bit)
-
-        # Online logistic regression gradient update: target y0 = 4096 if bit==0 else 0
-        # err = y0 - p0; dL/dw_k = err * x_k
-        err = (PROB_MAX if bit == 0 else 0) - p0
-        for k in range(n):
-            if active[k]:
-                delta = (err * xs[k]) >> 16
-                weights[k] = max(16, min(2048, weights[k] + delta))
-            self.ctx.update(ctx_keys[k], init_p0, bit)
-
     def finish(self) -> bytes:
         orig_low = self.low
         orig_end = self.low + self.range
@@ -223,6 +179,7 @@ class AdaptiveRangeReader:
         self.ctx = ContextBank()
         self.data = data
         self.pos = 0
+        self.eof_zeros = 0
         self.range: int = 0xFFFFFFFF
         self.code: int = 0
         for _ in range(4):
@@ -233,6 +190,9 @@ class AdaptiveRangeReader:
             b = self.data[self.pos]
             self.pos += 1
             return b
+        self.eof_zeros += 1
+        if self.eof_zeros > 32:
+            raise ValueError("Unexpected end of CX86 bitstream")
         return 0
 
     def _decode_with_p0(self, p0: int) -> int:
@@ -278,35 +238,6 @@ class AdaptiveRangeReader:
             self.ctx.update(ck, init_p0, bit)
         return bit
 
-    def get_bit_sgd(self, mixer_key: str, ctx_keys: Sequence[str], init_prob11: int = 1024) -> int:
-        init_p0 = max(1, min(PROB_MAX - 1, init_prob11 << 1))
-        n = len(ctx_keys)
-        weights = self.ctx.get_weights(mixer_key, n)
-        xs: List[int] = []
-        active: List[bool] = []
-        acc = 0
-        w_sum = 0
-        for k, ck in enumerate(ctx_keys):
-            p_k, cnt_k = self.ctx.get_p0_cnt(ck, init_p0)
-            x_k = STRETCH[p_k]
-            xs.append(x_k)
-            is_act = (k == 0) or (cnt_k > 0)
-            active.append(is_act)
-            if is_act:
-                wk = max(16, weights[k])
-                acc += wk * x_k
-                w_sum += wk
-        p0 = _squash(acc // w_sum) if w_sum > 0 else init_p0
-        bit = self._decode_with_p0(p0)
-
-        err = (PROB_MAX if bit == 0 else 0) - p0
-        for k in range(n):
-            if active[k]:
-                delta = (err * xs[k]) >> 16
-                weights[k] = max(16, min(2048, weights[k] + delta))
-            self.ctx.update(ctx_keys[k], init_p0, bit)
-        return bit
-
 
 class RawBitWriter:
     def __init__(self) -> None:
@@ -335,9 +266,6 @@ class RawBitWriter:
     def put_bit_mix(self, ctx_keys: Sequence[str], bit: int, init_prob11: int = 1024) -> None:
         self.put_bit("", bit)
 
-    def put_bit_sgd(self, mixer_key: str, ctx_keys: Sequence[str], bit: int, init_prob11: int = 1024) -> None:
-        self.put_bit("", bit)
-
     def finish(self) -> bytes:
         if self.bit_count > 0:
             self.out.append(self.cur_byte << (8 - self.bit_count))
@@ -357,20 +285,16 @@ class RawBitReader:
 
     def get_bit(self, ctx_key: str, init_prob11: int = 1024) -> int:
         if self.bit_pos == 8:
-            if self.byte_pos < len(self.data):
-                self.cur_byte = self.data[self.byte_pos]
-                self.byte_pos += 1
-            else:
-                self.cur_byte = 0
+            if self.byte_pos >= len(self.data):
+                raise ValueError("Unexpected end of raw CX86 bitstream")
+            self.cur_byte = self.data[self.byte_pos]
+            self.byte_pos += 1
             self.bit_pos = 0
         bit = (self.cur_byte >> (7 - self.bit_pos)) & 1
         self.bit_pos += 1
         return bit
 
     def get_bit_mix(self, ctx_keys: Sequence[str], init_prob11: int = 1024) -> int:
-        return self.get_bit("")
-
-    def get_bit_sgd(self, mixer_key: str, ctx_keys: Sequence[str], init_prob11: int = 1024) -> int:
         return self.get_bit("")
 
 
@@ -402,9 +326,6 @@ class StreamEncoder:
     def bit_mix(self, ctxs: Sequence[str], b: int, p0_11: int = 1024) -> None:
         self.backend.put_bit_mix(ctxs, b & 1, p0_11)
 
-    def bit_sgd(self, mkey: str, ctxs: Sequence[str], b: int, p0_11: int = 1024) -> None:
-        self.backend.put_bit_sgd(mkey, ctxs, b & 1, p0_11)
-
     def uint_bits(self, ctx: str, val: int, nbits: int) -> None:
         if nbits <= 0:
             return
@@ -423,17 +344,6 @@ class StreamEncoder:
             b = (val >> i) & 1
             p0 = root_priors.get(node, 1024) if root_priors else 1024
             self.backend.put_bit_mix((f"{base_ctx}:{node}", f"{base_ctx}:{prev_ctx}:{node}"), b, p0)
-            node = (node << 1) | b
-
-    def uint_bits_sgd(self, base_ctx: str, extra_ctxs: Sequence[str], val: int, nbits: int, root_priors: Optional[Dict[int, int]] = None) -> None:
-        if nbits <= 0:
-            return
-        node = 1
-        for i in range(nbits - 1, -1, -1):
-            b = (val >> i) & 1
-            p0 = root_priors.get(node, 1024) if root_priors else 1024
-            keys = [f"{base_ctx}:{node}"] + [f"{base_ctx}:{ec}:{node}" for ec in extra_ctxs]
-            self.backend.put_bit_sgd(f"{base_ctx}:m{node}", keys, b, p0)
             node = (node << 1) | b
 
     def index(self, ctx: str, val: int, count: int) -> None:
@@ -525,9 +435,6 @@ class StreamDecoder:
     def bit_mix(self, ctxs: Sequence[str], p0_11: int = 1024) -> int:
         return self.backend.get_bit_mix(ctxs, p0_11)
 
-    def bit_sgd(self, mkey: str, ctxs: Sequence[str], p0_11: int = 1024) -> int:
-        return self.backend.get_bit_sgd(mkey, ctxs, p0_11)
-
     def uint_bits(self, ctx: str, nbits: int) -> int:
         if nbits <= 0:
             return 0
@@ -548,19 +455,6 @@ class StreamDecoder:
         for i in range(nbits - 1, -1, -1):
             p0 = root_priors.get(node, 1024) if root_priors else 1024
             b = self.backend.get_bit_mix((f"{base_ctx}:{node}", f"{base_ctx}:{prev_ctx}:{node}"), p0)
-            val = (val << 1) | b
-            node = (node << 1) | b
-        return val
-
-    def uint_bits_sgd(self, base_ctx: str, extra_ctxs: Sequence[str], nbits: int, root_priors: Optional[Dict[int, int]] = None) -> int:
-        if nbits <= 0:
-            return 0
-        val = 0
-        node = 1
-        for i in range(nbits - 1, -1, -1):
-            p0 = root_priors.get(node, 1024) if root_priors else 1024
-            keys = [f"{base_ctx}:{node}"] + [f"{base_ctx}:{ec}:{node}" for ec in extra_ctxs]
-            b = self.backend.get_bit_sgd(f"{base_ctx}:m{node}", keys, p0)
             val = (val << 1) | b
             node = (node << 1) | b
         return val

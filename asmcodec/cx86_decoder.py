@@ -1,4 +1,4 @@
-"""CX86-v3 Research Decoder (`exp/v3-research`)."""
+"""CX86-Ultra v3 Compact Machine Code Decoder."""
 
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -23,8 +23,6 @@ from .ast_nodes import (
 from .cx86_bitstream import StreamDecoder
 from .cx86_coder import (
     C_FMT_TOKENS,
-    CX86Config,
-    DEFAULT_CONFIG,
     FPU_COMMON_LIST,
     INIT_MRU_R32,
     LOOP_LIST,
@@ -130,7 +128,6 @@ def get_string_bytes(
     dec: StreamDecoder,
     str_hist: bytearray,
     strip_nl_mode: bool = False,
-    use_lang_model: bool = True,
 ) -> bytes:
     if strip_nl_mode:
         has_nl = dec.bit("str:nl", 550) == 1
@@ -179,7 +176,7 @@ def get_string_bytes(
                 str_hist.append(b)
                 continue
 
-        if use_lang_model and prev_b in UNIVERSAL_BIGRAMS:
+        if prev_b in UNIVERSAL_BIGRAMS:
             if dec.bit("str:bi", 800) == 1:
                 b = UNIVERSAL_BIGRAMS[prev_b][dec.uint_bits_mix("str:bir", str(prev_b), 3)]
                 out.append(b)
@@ -207,7 +204,7 @@ def get_string_bytes(
     return bytes(out)
 
 
-def get_identifier(dec: StreamDecoder, str_hist: bytearray, use_lang_model: bool = True) -> str:
+def get_identifier(dec: StreamDecoder, str_hist: bytearray) -> str:
     if dec.bit("id:fast", 450) == 1:
         n = dec.var_uint("id:flen") + 1
         chars: List[str] = []
@@ -218,7 +215,7 @@ def get_identifier(dec: StreamDecoder, str_hist: bytearray, use_lang_model: bool
                 idx = 8 + dec.index("id:c24", 24)
             chars.append(IDENT_ALPHABET[idx])
         return "".join(chars)
-    return get_string_bytes(dec, str_hist, strip_nl_mode=False, use_lang_model=use_lang_model).decode("utf-8")
+    return get_string_bytes(dec, str_hist, strip_nl_mode=False).decode("utf-8")
 
 
 def _make_sym_offset_expr(sym: Optional[str], const: int) -> Optional[Expr]:
@@ -272,11 +269,10 @@ def _format_float64(u64: int) -> Optional[str]:
 
 
 class CX86Decoder:
-    def __init__(self, blob: bytes, config: CX86Config = DEFAULT_CONFIG) -> None:
+    def __init__(self, blob: bytes) -> None:
         if not blob:
             raise CX86DecodeError("Empty CX86 binary")
         self.blob = blob
-        self.cfg = config
         self.dec = StreamDecoder(blob)
         self.raw_bits = self.dec.raw_mode
         self.preserve_local_names = False
@@ -312,7 +308,7 @@ class CX86Decoder:
         else:
             binding = "local" if self.dec.bit("sym:b_loc", 500) == 1 else "weak"
         vis = "hidden" if self.dec.bit("sym:vis_hid", 1920) == 1 else "default"
-        name = get_identifier(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model)
+        name = get_identifier(self.dec, self.str_hist)
         used_names.add(name)
         meta = mod.ensure_sym_meta(name)
         meta.binding = binding
@@ -413,12 +409,11 @@ class CX86Decoder:
         sym = self._get_data_or_any_sym(use_mru=use_mru)
         add = self.dec.var_sint("imm:add")
         expr = _make_sym_offset_expr(sym, add)
-        assert expr is not None
+        if expr is None:
+            raise CX86DecodeError("Corrupt symbol offset expression")
         return expr
 
     def _get_mem_mode(self) -> int:
-        if self.cfg.use_sgd_mixer:
-            return self.dec.uint_bits_sgd("mem:mode", (f"o{self.prev_op}",), 3)
         return self.dec.uint_bits("mem:mode", 3)
 
     def _get_mem_op(self) -> MemOp:
@@ -505,17 +500,17 @@ class CX86Decoder:
         dk = self.dec.uint_bits("dk", 3)
         if dk == DATA_ASCIZ:
             cnt = 1 if self.dec.bit("d:multi", 1990) == 0 else (self.dec.var_uint("d:cnt") + 2)
-            vals = [get_string_bytes(self.dec, self.str_hist, strip_nl_mode=True, use_lang_model=self.cfg.use_lang_model) for _ in range(cnt)]
+            vals = [get_string_bytes(self.dec, self.str_hist, strip_nl_mode=True) for _ in range(cnt)]
             return DataDirective(kind="asciz", values=vals)
 
         if dk == DATA_ASCII:
             cnt = self.dec.var_uint("d:acnt") + 1
-            vals = [get_string_bytes(self.dec, self.str_hist, strip_nl_mode=False, use_lang_model=self.cfg.use_lang_model) for _ in range(cnt)]
+            vals = [get_string_bytes(self.dec, self.str_hist, strip_nl_mode=False) for _ in range(cnt)]
             return DataDirective(kind="ascii", values=vals)
 
         if dk == DATA_LONG:
             cnt = self.dec.var_uint("d:lcnt") + 1
-            if self.cfg.use_array_delta and cnt >= 3:
+            if cnt >= 3:
                 if self.dec.bit("d:lpat", 1300) == 1:
                     if self.dec.bit("d:lap", 1100) == 1:
                         start = self.dec.var_sint("d:lstart")
@@ -540,7 +535,7 @@ class CX86Decoder:
 
         if dk == DATA_FLOAT:
             cnt = self.dec.var_uint("d:fcnt") + 1
-            if self.cfg.use_array_delta and cnt >= 3:
+            if cnt >= 3:
                 if self.dec.bit("d:fap", 1400) == 1:
                     u0 = self.dec.uint_bits("d:f_hi12", 12) << 20
                     us = self.dec.uint_bits("d:f_hi12", 12) << 20
@@ -603,15 +598,7 @@ class CX86Decoder:
         raise CX86DecodeError(f"Unknown data tag {dk}")
 
     def _decode_cx86_op(self) -> List[Instruction]:
-        if self.cfg.use_sgd_mixer:
-            opcode = self.dec.uint_bits_sgd(
-                "op",
-                (f"p{self.prev_op}", f"pp{self.prev2_op}_{self.prev_op}", f"r{self.mru[0]}"),
-                5,
-                OPCODE_ROOT_PRIORS,
-            )
-        else:
-            opcode = self.dec.uint_bits_mix("op", str(self.prev_op), 5, OPCODE_ROOT_PRIORS)
+        opcode = self.dec.uint_bits_mix("op", str(self.prev_op), 5, OPCODE_ROOT_PRIORS)
         self.prev2_op = self.prev_op
         self.prev_op = opcode
         out: List[Instruction] = []
@@ -717,14 +704,7 @@ class CX86Decoder:
             self._boost_r32(0)
 
         elif opcode == OP_M_LOAD_ALU:
-            if self.cfg.use_expr_regfree:
-                if self.dec.bit("la:eax", 400) == 1:
-                    reg_op = REGISTERS["eax"]
-                    self._boost_r32(0)
-                else:
-                    reg_op = self._get_r32_excl(0)
-            else:
-                reg_op = self._get_r32()
+            reg_op = self._get_r32()
             src1 = self._get_op32_rim(role="mov")
             alu_id = self.dec.uint_bits("alu", 3)
             src2 = self._get_op32_rim(role="alu")
@@ -734,11 +714,6 @@ class CX86Decoder:
                 if self.dec.bit("la:st", 1450) == 1:
                     dst_mem = self._get_mem_op()
                     out.append(Instruction("movl", operands=[reg_op, dst_mem]))
-            elif self.cfg.use_expr_regfree:
-                if self.dec.bit("la:jcc", 600) == 1:
-                    cc = self.dec.uint_bits("cc", 4)
-                    tgt = self._get_branch_tgt()
-                    out.append(Instruction("j" + CANONICAL_CC[cc], operands=[MemOp(disp=SymRef(tgt))]))
 
         elif opcode == OP_M_LOOP_LATCH:
             if self.dec.bit("ll:dj", 1024) == 1:
@@ -929,7 +904,7 @@ class CX86Decoder:
             if self.dec.bit("t2:cat", 1990) == 1:
                 mn = UNIVERSAL_MNEMONICS[self.dec.index("t2:mid", len(UNIVERSAL_MNEMONICS))]
             else:
-                mn = get_identifier(self.dec, bytearray(), use_lang_model=self.cfg.use_lang_model)
+                mn = get_identifier(self.dec, bytearray())
             pfxs: List[str] = []
             if self.dec.bit("t2:hpfx", 1850) == 1:
                 npfx = self.dec.var_uint("t2:npfx") + 1
@@ -954,6 +929,12 @@ class CX86Decoder:
         return out
 
     def decode(self) -> CX86DecodedResult:
+        try:
+            return self._decode_impl()
+        except (IndexError, KeyError, ZeroDivisionError) as exc:
+            raise CX86DecodeError(f"Corrupt CX86 stream: {exc}") from exc
+
+    def _decode_impl(self) -> CX86DecodedResult:
         mod = ModuleIR()
         used_names: set = set()
 
@@ -975,8 +956,8 @@ class CX86Decoder:
         else:
             scnt = self.dec.var_uint("sh:cnt")
             for _ in range(scnt):
-                snm = get_string_bytes(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model).decode("utf-8")
-                sfl = get_string_bytes(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model).decode("utf-8")
+                snm = get_string_bytes(self.dec, self.str_hist).decode("utf-8")
+                sfl = get_string_bytes(self.dec, self.str_hist).decode("utf-8")
                 snb = self.dec.bit("sh:nb") == 1
                 sent = self.dec.var_uint("sh:ent") if self.dec.bit("sh:entnz", 1900) == 1 else 0
                 mod.get_or_create_section(snm, flags=sfl, nobits=snb, entsize=sent)
@@ -1015,7 +996,7 @@ class CX86Decoder:
         if self.dec.bit("st:hcust", 1980) == 1:
             ncust = self.dec.var_uint("st:ncust") + 1
             for _ in range(ncust):
-                ename = get_identifier(self.dec, self.str_hist, use_lang_model=self.cfg.use_lang_model)
+                ename = get_identifier(self.dec, self.str_hist)
                 used_names.add(ename)
                 emeta = mod.ensure_sym_meta(ename)
                 emeta.binding = "global"
@@ -1228,11 +1209,11 @@ def format_module_att(mod: ModuleIR) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def decode_cx86_to_att(blob: bytes, config: CX86Config = DEFAULT_CONFIG) -> str:
-    res = CX86Decoder(blob, config=config).decode()
+def decode_cx86_to_att(blob: bytes) -> str:
+    res = CX86Decoder(blob).decode()
     return format_module_att(res.module)
 
 
-def decode_cx86_to_x86(blob: bytes, config: CX86Config = DEFAULT_CONFIG) -> EncodedModule:
-    res = CX86Decoder(blob, config=config).decode()
+def decode_cx86_to_x86(blob: bytes) -> EncodedModule:
+    res = CX86Decoder(blob).decode()
     return X86Encoder(res.module).encode()

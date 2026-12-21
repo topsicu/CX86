@@ -427,6 +427,29 @@ class TestCX86RoundTripRegressions(unittest.TestCase):
             with self.assertRaises(Exception, msg=bad):
                 _asm_bytes(bad)
 
+    def test_decoder_corrupt_and_truncated_inputs(self) -> None:
+        import random
+        from asmcodec.cx86_decoder import CX86Decoder, CX86DecodeError
+
+        src = ".text\n.globl main\nmain:\n    movl $1, %eax\n    ret\n"
+        rng = random.Random(42)
+        samples = [b"", b"\xfe", b"\xff", b"\x00", b"\xff\x00"]
+        for raw in (False, True):
+            blob = encode_att_to_cx86(src, raw_bits=raw)
+            samples.extend(blob[:cut] for cut in range(1, len(blob)))
+            for _ in range(100):
+                b = bytearray(blob)
+                b[rng.randrange(len(b))] ^= 1 << rng.randrange(8)
+                samples.append(bytes(b))
+        samples.extend(
+            bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 32))) for _ in range(150)
+        )
+        for s in samples:
+            try:
+                CX86Decoder(s).decode()
+            except (ValueError, CX86DecodeError):
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

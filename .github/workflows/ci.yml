@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install GNU binutils & gcc-multilib
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils gcc-multilib
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Corpus benchmark (90 files)
+        run: python3 cli.py benchmark assembly_to_machine_code
+      - name: Verify against GNU as --32 and ELF32 linker
+        run: |
+          python3 - <<'PY'
+          import glob, subprocess, tempfile
+          from pathlib import Path
+          from asmcodec.cx86_coder import encode_att_to_cx86
+          from asmcodec.cx86_decoder import decode_cx86_to_att, decode_cx86_to_x86
+          from asmcodec.elf32 import build_elf32_relocatable
+
+          files = sorted(glob.glob("assembly_to_machine_code/*.asm"))
+          with tempfile.TemporaryDirectory() as tmp:
+              t = Path(tmp)
+              for f in files:
+                  src = Path(f).read_text(encoding="utf-8")
+                  blob = encode_att_to_cx86(src)
+                  dec_asm = t / "dec.s"
+                  dec_asm.write_text(decode_cx86_to_att(blob), encoding="utf-8")
+                  subprocess.run(["as", "--32", str(dec_asm), "-o", str(t / "gas.o")], check=True)
+                  elf_o = t / "cx86.o"
+                  elf_o.write_bytes(build_elf32_relocatable(decode_cx86_to_x86(blob)))
+                  subprocess.run(["objdump", "-d", "-r", str(elf_o)], check=True, stdout=subprocess.DEVNULL)
+                  if ".globl main" in src or "\nmain:" in src:
+                      subprocess.run(["gcc", "-m32", "-no-pie", str(elf_o), "-o", str(t / "prog")], check=True)
+                  elif "_start:" in src:
+                      subprocess.run(["ld", "-m", "elf_i386", str(elf_o), "-o", str(t / "prog")], check=True)
+          print(f"Verified {len(files)}/90 files with GNU as --32, objdump, and gcc/ld.")
+          PY

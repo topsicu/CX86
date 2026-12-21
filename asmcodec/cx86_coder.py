@@ -1,12 +1,4 @@
-"""CX86-v3 Research Encoder (`exp/v3-research`): Ablation & Combination Testbed.
-
-Supports independent toggling of all 5 research compaction ideas:
-  - `use_lang_model`: Universal static RO/EN/C-stdio Order-1 bigram predictor for strings
-  - `use_array_delta`: Arithmetic-progression & delta coding for `.long`/`.float` arrays
-  - `use_sgd_mixer`: True Online-SGD PAQ8 logistic mixer across 4 contexts (opcodes & mem modes)
-  - `use_expr_regfree`: Register-free accumulator expressions (`M_LOAD_CMP_JCC` + implicit `%eax`)
-  - `use_semantic`: Safe functional-equivalence peephole canonicalization (preserves runtime behavior)
-"""
+"""CX86-Ultra v3 Compact Machine Code Encoder."""
 
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -162,24 +154,6 @@ UNIVERSAL_BIGRAM_MAPS: Dict[int, Dict[int, int]] = {
 }
 
 
-@dataclass(frozen=True)
-class CX86Config:
-    use_lang_model: bool = True
-    use_array_delta: bool = True
-    use_sgd_mixer: bool = True
-    use_expr_regfree: bool = True
-    use_semantic: bool = False
-
-
-DEFAULT_CONFIG = CX86Config(
-    use_lang_model=True,
-    use_array_delta=True,
-    use_sgd_mixer=False,
-    use_expr_regfree=False,
-    use_semantic=False,
-)
-
-
 def _build_opcode_tree_priors() -> Dict[int, int]:
     w = [
         8, 16, 18, 4, 12, 4, 9, 5,
@@ -220,84 +194,7 @@ def build_target_order(cur_lbl: int, total_lbls: int) -> List[int]:
 
 
 # ---------------------------------------------------------------------------
-# Idea 3: Safe Semantic Peephole Canonicalization (Preserves Functional Behavior)
-# ---------------------------------------------------------------------------
-
-_CLOBBERS_ALL_FLAGS = {
-    "cmpl", "cmpb", "cmpw", "testl", "testb", "testw",
-    "addl", "subl", "xorl", "andl", "orl", "imull",
-    "call", "ret", "leave", "jmp",
-}
-_NO_CF_JCC = {"je", "jz", "jne", "jnz", "js", "jns", "jle", "jng", "jg", "jnle"}
-_READS_CF = {"adcl", "sbbl", "rcll", "rcrl", "jc", "jnc", "jb", "jnae", "jae", "jnb", "ja", "jnbe", "jbe", "jna"}
-
-
-def canonicalize_module_semantic(mod: ModuleIR, equ_map: Dict[str, EquDef], sym_pos: Dict[str, Tuple[str, int]], item_off: Dict[Tuple[str, int], int]) -> ModuleIR:
-    """Apply safe, behavior-preserving x86-32 peephole canonicalizations."""
-    new_mod = ModuleIR(
-        sections=[], equs=list(mod.equs), commons=list(mod.commons), sym_meta=dict(mod.sym_meta)
-    )
-    for sec in mod.sections:
-        new_sec = SectionIR(
-            name=sec.name, flags=sec.flags, nobits=sec.nobits, items=[], entsize=sec.entsize
-        )
-        if not ("x" in sec.flags and not sec.nobits):
-            new_sec.items = list(sec.items)
-            new_mod.sections.append(new_sec)
-            continue
-
-        items = sec.items
-        n = len(items)
-        for idx, it in enumerate(items):
-            if not isinstance(it, Instruction) or it.prefixes or it.indirect:
-                new_sec.items.append(it)
-                continue
-
-            nxt = items[idx + 1] if idx + 1 < n else None
-            nxt_mn = nxt.mnemonic if isinstance(nxt, Instruction) else None
-
-            # 1. `movl $0, %reg` -> `xorl %reg, %reg` when next insn clobbers all flags or is `int $0x80`
-            if (
-                it.mnemonic == "movl" and len(it.operands) == 2
-                and isinstance(it.operands[0], ImmOp)
-                and isinstance(it.operands[1], RegOp) and it.operands[1].cls == "R32"
-            ):
-                rv = eval_expr(it.operands[0].expr, sym_pos, item_off, equ_map)
-                if rv.is_const and rv.const == 0 and (nxt_mn in _CLOBBERS_ALL_FLAGS or nxt_mn == "int"):
-                    new_sec.items.append(Instruction("xorl", operands=[it.operands[1], it.operands[1]], line_no=it.line_no))
-                    continue
-
-            # 2. `cmpl $0, %reg` before ZF/SF-only Jcc -> `testl %reg, %reg`
-            if (
-                it.mnemonic == "cmpl" and len(it.operands) == 2
-                and isinstance(it.operands[0], ImmOp)
-                and isinstance(it.operands[1], RegOp) and it.operands[1].cls == "R32"
-                and nxt_mn in _NO_CF_JCC
-            ):
-                rv = eval_expr(it.operands[0].expr, sym_pos, item_off, equ_map)
-                if rv.is_const and rv.const == 0:
-                    new_sec.items.append(Instruction("testl", operands=[it.operands[1], it.operands[1]], line_no=it.line_no))
-                    continue
-
-            # 3. `addl $1, %r` / `subl $1, %r` -> `incl %r` / `decl %r` when CF is not read next
-            if (
-                it.mnemonic in ("addl", "subl") and len(it.operands) == 2
-                and isinstance(it.operands[0], ImmOp)
-                and isinstance(it.operands[1], RegOp) and it.operands[1].cls == "R32"
-                and nxt_mn not in _READS_CF
-            ):
-                rv = eval_expr(it.operands[0].expr, sym_pos, item_off, equ_map)
-                if rv.is_const and rv.const == 1:
-                    new_sec.items.append(Instruction("incl" if it.mnemonic == "addl" else "decl", operands=[it.operands[1]], line_no=it.line_no))
-                    continue
-
-            new_sec.items.append(it)
-        new_mod.sections.append(new_sec)
-    return new_mod
-
-
-# ---------------------------------------------------------------------------
-# String Compressor (with toggleable Idea 2: Universal Static Bigram LM)
+# String Compressor (with Universal Static Bigram LM)
 # ---------------------------------------------------------------------------
 
 def _find_best_lz_match(hist: bytearray, target: bytes, pos: int) -> Tuple[int, int]:
@@ -334,7 +231,6 @@ def put_string_bytes(
     data: bytes,
     str_hist: bytearray,
     strip_nl_mode: bool = False,
-    use_lang_model: bool = True,
 ) -> None:
     if strip_nl_mode:
         has_nl = data.endswith(b"\n")
@@ -403,8 +299,7 @@ def put_string_bytes(
                 continue
             enc.bit("str:u8c", 0, 40)
 
-        # Idea 2: Universal Static Order-1 Bigram Predictor (RO / EN / C-stdio)
-        if use_lang_model and prev_b in UNIVERSAL_BIGRAM_MAPS:
+        if prev_b in UNIVERSAL_BIGRAM_MAPS:
             bmap = UNIVERSAL_BIGRAM_MAPS[prev_b]
             if b in bmap:
                 enc.bit("str:bi", 1, 800)
@@ -447,7 +342,7 @@ def put_string_bytes(
         str_hist.append(0x0A)
 
 
-def put_identifier(enc: StreamEncoder, name: str, str_hist: bytearray, use_lang_model: bool = True) -> None:
+def put_identifier(enc: StreamEncoder, name: str, str_hist: bytearray) -> None:
     raw = name.encode("utf-8")
     all_alpha = all(chr(b) in IDENT_CHAR_TO_IDX for b in raw) and 1 <= len(raw) <= 32
     if all_alpha:
@@ -463,7 +358,7 @@ def put_identifier(enc: StreamEncoder, name: str, str_hist: bytearray, use_lang_
                 enc.index("id:c24", idx - 8, 24)
     else:
         enc.bit("id:fast", 0, 450)
-        put_string_bytes(enc, raw, str_hist, strip_nl_mode=False, use_lang_model=use_lang_model)
+        put_string_bytes(enc, raw, str_hist, strip_nl_mode=False)
 
 
 @dataclass
@@ -504,11 +399,9 @@ class CX86Coder:
         module: ModuleIR,
         preserve_local_names: bool = False,
         raw_bits: bool = False,
-        config: CX86Config = DEFAULT_CONFIG,
     ) -> None:
         self.preserve_local_names = preserve_local_names
         self.raw_bits = raw_bits
-        self.cfg = config
 
         x86_enc = X86Encoder(module)
         self.x86_result = x86_enc.encode()
@@ -516,11 +409,7 @@ class CX86Coder:
         self.sym_positions = x86_enc.sym_positions
         self.item_offsets = x86_enc.item_offsets
 
-        if self.cfg.use_semantic:
-            self.module = canonicalize_module_semantic(module, self.equ_map, self.sym_positions, self.item_offsets)
-        else:
-            self.module = module
-        self.module = self._materialize_local_commons(self.module)
+        self.module = self._materialize_local_commons(module)
 
     def _materialize_local_commons(self, mod: ModuleIR) -> ModuleIR:
         """Turn local `.comm`/`.lcomm` allocations into explicit `.bss` items.
@@ -701,16 +590,7 @@ class CX86Coder:
     # -----------------------------------------------------------------------
 
     def _emit_opcode(self, st: CodeEncoderState, opcode: int) -> None:
-        if self.cfg.use_sgd_mixer:
-            st.enc.uint_bits_sgd(
-                "op",
-                (f"p{st.prev_op}", f"pp{st.prev2_op}_{st.prev_op}", f"r{st.mru[0]}"),
-                opcode,
-                5,
-                OPCODE_ROOT_PRIORS,
-            )
-        else:
-            st.enc.uint_bits_mix("op", str(st.prev_op), opcode, 5, OPCODE_ROOT_PRIORS)
+        st.enc.uint_bits_mix("op", str(st.prev_op), opcode, 5, OPCODE_ROOT_PRIORS)
         st.prev2_op = st.prev_op
         st.prev_op = opcode
 
@@ -835,10 +715,7 @@ class CX86Coder:
             enc.var_sint("imm:add", rv.const)
 
     def _put_mem_mode(self, st: CodeEncoderState, mode: int) -> None:
-        if self.cfg.use_sgd_mixer:
-            st.enc.uint_bits_sgd("mem:mode", (f"o{st.prev_op}",), mode, 3)
-        else:
-            st.enc.uint_bits("mem:mode", mode, 3)
+        st.enc.uint_bits("mem:mode", mode, 3)
 
     def _put_mem_op(self, st: CodeEncoderState, mem: MemOp, plan: SymTablePlan) -> None:
         enc = st.enc
@@ -1318,15 +1195,7 @@ class CX86Coder:
     ) -> CX86OpEmitter:
         def _emit(st: CodeEncoderState) -> None:
             self._emit_opcode(st, OP_M_LOAD_ALU)
-            if self.cfg.use_expr_regfree:
-                if reg_op.num == 0:
-                    st.enc.bit("la:eax", 1, 400)
-                    self._boost_r32(st, 0)
-                else:
-                    st.enc.bit("la:eax", 0, 400)
-                    self._put_r32_excl(st, reg_op, 0)
-            else:
-                self._put_r32(st, reg_op)
+            self._put_r32(st, reg_op)
             self._put_op32_rim(st, src1, plan, role="mov")
             st.enc.uint_bits("alu", alu_id, 3)
             self._put_op32_rim(st, src2, plan, role="alu")
@@ -1334,12 +1203,6 @@ class CX86Coder:
                 st.enc.bit("la:st", 1 if dst_mem is not None else 0, 1450)
                 if dst_mem is not None:
                     self._put_mem_op(st, dst_mem, plan)
-            elif self.cfg.use_expr_regfree:
-                st.enc.bit("la:jcc", 1 if jcc_info is not None else 0, 600)
-                if jcc_info is not None:
-                    cc, lbl_sym = jcc_info
-                    st.enc.uint_bits("cc", cc, 4)
-                    self._put_branch_tgt(st, plan.code_idx[lbl_sym], len(plan.code_syms))
         return _emit
 
     def _make_inc_cmp_jcc_emitter(
@@ -1636,16 +1499,6 @@ class CX86Coder:
                 and i2.operands[0] == reg_op and isinstance(i2.operands[1], MemOp)
             ):
                 matches.append((start + 3, reg_op, src1, alu_id, src2, i2.operands[1], None))
-        elif alu_id == 7 and self.cfg.use_expr_regfree and start + 2 < n:
-            i2 = insns[start + 2]
-            if (
-                not i2.prefixes and i2.mnemonic.startswith("j") and i2.mnemonic[1:] in COND_CODES
-                and len(i2.operands) == 1 and isinstance(i2.operands[0], MemOp)
-                and self._is_code_target(i2.operands[0], plan)
-            ):
-                lbl_sym = self._eval(i2.operands[0].disp).pos_sym
-                assert lbl_sym is not None
-                matches.append((start + 3, reg_op, src1, alu_id, src2, None, (COND_CODES[i2.mnemonic[1:]], lbl_sym)))
         return matches
 
     # -----------------------------------------------------------------------
@@ -1920,7 +1773,7 @@ class CX86Coder:
             enc.index("t2:mid", MNEMONIC_TO_IDX[m], len(MNEMONIC_TO_IDX))
         else:
             enc.bit("t2:cat", 0, 1990)
-            put_identifier(enc, m, bytearray(), use_lang_model=self.cfg.use_lang_model)
+            put_identifier(enc, m, bytearray())
 
         enc.bit("t2:hpfx", 1 if insn.prefixes else 0, 1850)
         if insn.prefixes:
@@ -1983,7 +1836,7 @@ class CX86Coder:
                 enc.var_uint("d:cnt", len(item.values) - 2)
             for bv in item.values:
                 assert isinstance(bv, bytes)
-                put_string_bytes(enc, bv, str_hist, strip_nl_mode=True, use_lang_model=self.cfg.use_lang_model)
+                put_string_bytes(enc, bv, str_hist, strip_nl_mode=True)
             return
 
         if k == "ascii":
@@ -1991,7 +1844,7 @@ class CX86Coder:
             enc.var_uint("d:acnt", len(item.values) - 1)
             for bv in item.values:
                 assert isinstance(bv, bytes)
-                put_string_bytes(enc, bv, str_hist, strip_nl_mode=False, use_lang_model=self.cfg.use_lang_model)
+                put_string_bytes(enc, bv, str_hist, strip_nl_mode=False)
             return
 
         if k == "long":
@@ -1999,7 +1852,7 @@ class CX86Coder:
             nvals = len(item.values)
             enc.var_uint("d:lcnt", nvals - 1)
             rvs = [self._eval(ve) for ve in item.values]  # type: ignore[arg-type]
-            if self.cfg.use_array_delta and nvals >= 3 and all(rv.is_const for rv in rvs):
+            if nvals >= 3 and all(rv.is_const for rv in rvs):
                 cvals = [rv.const for rv in rvs]
                 step = cvals[1] - cvals[0]
                 is_ap = all((cvals[j] - cvals[j - 1]) == step for j in range(2, nvals))
@@ -2018,7 +1871,7 @@ class CX86Coder:
                         enc.var_sint("d:ldel", d)
                     return
                 enc.bit("d:lpat", 0, 1300)
-            elif self.cfg.use_array_delta and nvals >= 3:
+            elif nvals >= 3:
                 enc.bit("d:lpat", 0, 1300)
             for rv in rvs:
                 self._put_imm_rv(enc, rv, plan, role="data")
@@ -2045,7 +1898,7 @@ class CX86Coder:
             nvals = len(item.values)
             enc.var_uint("d:fcnt", nvals - 1)
             u32s = [struct.unpack("<I", _pack_float_literal("<f", str(fs)))[0] for fs in item.values]
-            if self.cfg.use_array_delta and nvals >= 3:
+            if nvals >= 3:
                 fvals = [struct.unpack("<f", struct.pack("<I", u))[0] for u in u32s]
                 step = fvals[1] - fvals[0]
                 try:
@@ -2137,7 +1990,7 @@ class CX86Coder:
             enc.bit("sym:b_glob", 0, 550)
             enc.bit("sym:b_loc", 1 if binding == "local" else 0, 500)
         enc.bit("sym:vis_hid", 1 if vis == "hidden" else 0, 1920)
-        put_identifier(enc, name, str_hist, use_lang_model=self.cfg.use_lang_model)
+        put_identifier(enc, name, str_hist)
 
     def encode(self) -> bytes:
         referenced = self._collect_referenced_symbols()
@@ -2166,8 +2019,8 @@ class CX86Coder:
         else:
             enc.var_uint("sh:cnt", len(sections))
             for sec in sections:
-                put_string_bytes(enc, sec.name.encode("utf-8"), str_hist, use_lang_model=self.cfg.use_lang_model)
-                put_string_bytes(enc, sec.flags.encode("utf-8"), str_hist, use_lang_model=self.cfg.use_lang_model)
+                put_string_bytes(enc, sec.name.encode("utf-8"), str_hist)
+                put_string_bytes(enc, sec.flags.encode("utf-8"), str_hist)
                 enc.bit("sh:nb", 1 if sec.nobits else 0)
                 enc.bit("sh:entnz", 1 if sec.entsize else 0, 1900)
                 if sec.entsize:
@@ -2201,7 +2054,7 @@ class CX86Coder:
         if len(plan.custom_ext_syms) > 0:
             enc.var_uint("st:ncust", len(plan.custom_ext_syms) - 1)
             for sname in plan.custom_ext_syms:
-                put_identifier(enc, sname, str_hist, use_lang_model=self.cfg.use_lang_model)
+                put_identifier(enc, sname, str_hist)
                 meta = self.module.sym_meta.get(sname)
                 is_sp = meta is not None and (meta.binding == "weak" or meta.visibility == "hidden")
                 enc.bit("st:esp", 1 if is_sp else 0, 2020)
@@ -2371,7 +2224,6 @@ def encode_att_to_cx86(
     source: str,
     preserve_local_names: bool = False,
     raw_bits: bool = False,
-    config: CX86Config = DEFAULT_CONFIG,
 ) -> bytes:
     mod = parse_att_assembly(source)
-    return CX86Coder(mod, preserve_local_names=preserve_local_names, raw_bits=raw_bits, config=config).encode()
+    return CX86Coder(mod, preserve_local_names=preserve_local_names, raw_bits=raw_bits).encode()
