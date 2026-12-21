@@ -4,6 +4,8 @@
 
 **Asamblor x86-32 (AT&T) & format binar compact de cod mașină**
 
+**Echipa (Grupa 141):** Bejan-Topsi Răzvan-Robert · Tudor Bichiș
+
 `Python 3.12` · `Zero dependențe` · `4,29 KB / 90 programe` · `14,87 biți / instrucțiune` · `29/29 teste`
 
 </div>
@@ -89,3 +91,5 @@ cx86 bench
 cx86 bench extra_tests
 python -m unittest discover -s tests -v
 ```
+
+> **Fișiere in/out generate (90 programe):** [`outputs.zip`](outputs.zip) (`in/*.asm`, `out_x86/*.o` + `*.hex.txt`, `out_cx86/*.cx86`, `out_decoded/*.decoded.asm`).
